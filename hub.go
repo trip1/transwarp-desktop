@@ -78,9 +78,13 @@ type device struct {
 
 type directory struct {
 	Self struct {
-		Name   string `json:"name"`
-		MeshIP string `json:"mesh_ip"`
-		Admin  bool   `json:"admin"`
+		Name          string   `json:"name"`
+		MeshIP        string   `json:"mesh_ip"`
+		Admin         bool     `json:"admin"`
+		Shields       bool     `json:"shields"`
+		Profile       string   `json:"profile"`
+		ServiceGrants []string `json:"service_grants"`
+		AdminUntil    string   `json:"admin_until"`
 	} `json:"self"`
 	Devices  []device `json:"devices"`
 	Services []struct {
@@ -123,6 +127,9 @@ func cmdDevices(ctx context.Context, hub string) error {
 		return err
 	}
 	fmt.Printf("self %s (%s) admin=%v\n", safe(d.Self.Name), d.Self.MeshIP, d.Self.Admin)
+	if d.Self.Shields {
+		fmt.Println("Shields:", access(d.Self.Profile, d.Self.Admin, d.Self.AdminUntil, d.Self.ServiceGrants))
+	}
 	for _, x := range d.Devices {
 		on := "offline"
 		if x.Online {

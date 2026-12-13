@@ -21,8 +21,11 @@ const usage = `usage: transwarp COMMAND
   up [NAME] [--exit NAME|none]            bring the tunnel up (foreground; Ctrl-C or 'down' stops it)
   daemon [NAME] [--exit NAME|none]        same as up, for the systemd unit
   down | status | profiles
+  check [NAME] [--exit NAME|none]         offline routing, DNS and IPv6 configuration
+  backup NAME FILE | restore FILE         encrypted local profile, no overwrite
   services | devices | wake NAME | speed
   beam send FILE PEER | beam receive [DIR]
+  admin history | add NAME | set NAME --profile PROFILE [--service-grants a,b] [--admin-ttl D] [--apply]
   admin clients | add NAME [--nebula] [--lan] [--exit] [--peers] [--admin] [--groups a,b] [--ttl D] [--guest]
         renew NAME [--ttl D] | revoke NAME | set NAME [--lan=B] [--exit=B] [--peers=B] [--admin=B] [--groups a,b]
         rules [add FROM TO PROTO PORT | rm ID] | wol [add NAME MAC [BROADCAST] | rm NAME]
@@ -52,7 +55,17 @@ func run(ctx context.Context, args []string) error {
 			return errors.New("usage: transwarp enroll 'transwarp://enroll?...'")
 		}
 		return cmdEnroll(ctx, rest[0])
-	case "up", "daemon":
+	case "backup":
+		if len(rest) != 2 || !validName(rest[0]) {
+			return errors.New(usage)
+		}
+		return backup(rest[0], rest[1])
+	case "restore":
+		if len(rest) != 1 {
+			return errors.New(usage)
+		}
+		return backup("", rest[0])
+	case "up", "daemon", "check":
 		f, pos, err := flags(rest, "--exit=")
 		if err != nil || len(pos) > 1 {
 			return errors.New(usage)
@@ -60,6 +73,9 @@ func run(ctx context.Context, args []string) error {
 		name := ""
 		if len(pos) == 1 {
 			name = pos[0]
+		}
+		if cmd == "check" {
+			return checkProfile(name, f["--exit"])
 		}
 		return cmdUp(ctx, name, f["--exit"])
 	case "down":
@@ -135,11 +151,14 @@ func flags(args []string, known ...string) (map[string]string, []string, error) 
 		case hasV:
 		case isBool:
 			v = "true"
-		case i+1 < len(args):
+		case i+1 < len(args) && !strings.HasPrefix(args[i+1], "--"):
 			i++
 			v = args[i]
 		default:
 			return nil, nil, fmt.Errorf("%s needs a value", k)
+		}
+		if _, exists := f[k]; exists {
+			return nil, nil, fmt.Errorf("duplicate flag %s", k)
 		}
 		f[k] = v
 	}

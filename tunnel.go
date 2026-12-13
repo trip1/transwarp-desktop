@@ -245,15 +245,7 @@ func ipnet(p netip.Prefix) *net.IPNet {
 	return &net.IPNet{IP: p.Addr().AsSlice(), Mask: net.CIDRMask(p.Bits(), p.Addr().BitLen())}
 }
 
-func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.Addr) error {
-	c, err := parseWG(s.Config)
-	if err != nil {
-		return err
-	}
-	pk, err := wgtypes.ParseKey(strings.TrimSpace(string(key)))
-	if err != nil {
-		return fmt.Errorf("private key: %w", err)
-	}
+func (c wgConf) routes(exit string) ([]netip.Prefix, bool, error) {
 	h := c.hub()
 	hasDefault := false
 	var routes []netip.Prefix
@@ -268,10 +260,27 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 	}
 	useExit := exit != "" && exit != "none"
 	if useExit && !hasDefault {
-		return errors.New("this client has no internet exit (gofire mesh client set NAME --exit=true, then re-enroll)")
+		return nil, false, errors.New("this client has no internet exit (gofire mesh client set NAME --exit=true, then re-enroll)")
 	}
 	if useExit && exit != "hub" && !strings.EqualFold(exit, c.Peers[h].Name) {
-		return fmt.Errorf("WireGuard exits: only the hub (%s); use --exit %s", c.Peers[h].Name, c.Peers[h].Name)
+		return nil, false, fmt.Errorf("WireGuard exits: only the hub (%s); use --exit %s", c.Peers[h].Name, c.Peers[h].Name)
+	}
+	return routes, useExit, nil
+}
+
+func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.Addr) error {
+	c, err := parseWG(s.Config)
+	if err != nil {
+		return err
+	}
+	pk, err := wgtypes.ParseKey(strings.TrimSpace(string(key)))
+	if err != nil {
+		return fmt.Errorf("private key: %w", err)
+	}
+	h := c.hub()
+	routes, useExit, err := c.routes(exit)
+	if err != nil {
+		return err
 	}
 	routes, skipped := splitLAN(routes, local)
 	if _, err := netlink.LinkByName(wgIface); err == nil {

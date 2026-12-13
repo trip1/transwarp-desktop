@@ -50,13 +50,45 @@ sudo cp transwarp.service /etc/systemd/system/   # edit ExecStart for NAME / --e
 sudo systemctl enable --now transwarp
 ```
 
-### Admin (clients with `gofire mesh client set NAME --admin=true`)
+### Shields and admin
+
+Use an active admin tunnel. `devices` shows your access; `admin clients` shows effective flags,
+profile, service grants and expiration times. Legacy admins without a deadline are permanent.
+Keep a separate tested operator login before changing access. Older hubs remain readable;
+profile writes and `admin history` require `self.shields=true`. No automatic migration.
+
+```sh
+transwarp admin clients
+transwarp admin history                         # latest 50, newest first, no local log
+transwarp services                              # exact, case-sensitive service names
+transwarp admin add tablet --profile guest --service-grants Files    # preview
+transwarp admin add tablet --profile guest --service-grants Files --apply
+transwarp admin set tablet --profile crew --service-grants Files,Music
+transwarp admin set tablet --profile crew --service-grants Files,Music --apply
+transwarp admin set laptop --profile captain --admin-ttl 1h          # preview
+transwarp admin renew tablet --ttl 12h          # issues a new one-time code immediately
+transwarp admin revoke tablet                   # immediate; use another admin
+```
+
+Profile changes preview by default; `--apply` prints the preview and writes. Grants replace the
+entire list; omitted means none for limited profiles. Never combine profiles with legacy access
+flags or groups. Renew and re-enroll after route changes. Do not renew, revoke or change your
+own client from its tunnel. `renew` is for enrollment, not extending captain privileges.
+
+- `officer`: all services, LAN, internet exit and WireGuard peers. `captain` adds admin for
+  `15m` (default), `1h` or `8h`, then has officer access. Only these profiles can use `--nebula`;
+  Nebula peer reachability depends on separate firewall rules, not the WireGuard peers flag.
+- WireGuard only: `crew`, `systems`, `iot` and `guest` see approved services; `civilian` also gets
+  internet exit. Guest enrollment defaults to 24h and cannot exceed it. `--guest` is shorthand
+  for `--profile guest`, including preview. Service names filter the directory, not arbitrary URLs.
+  The hub can allow a registered TCP port on a validated IPv4 host on an advertised LAN; a `/32`
+  route alone grants no ports. This does not restrict direct local access outside the tunnel.
+
+Legacy commands (no Shields preview):
 
 ```sh
 transwarp admin clients
 transwarp admin add NAME [--nebula] [--lan] [--exit] [--peers] [--admin] [--groups a,b] [--ttl 90d]
-transwarp admin add NAME --guest                   # 24 h, no lan/exit/peers; prints a terminal QR + the code
-transwarp admin renew NAME [--ttl D] | revoke NAME
 transwarp admin set NAME --lan=false --exit=true --groups a,b
 transwarp admin rules [add FROM TO PROTO PORT | rm ID]
 transwarp admin wol [add NAME MAC [BROADCAST] | rm NAME]
@@ -64,6 +96,30 @@ transwarp admin services [add NAME URL [KIND] | rm NAME]
 ```
 
 Join codes are printed to stdout only (never logged); treat that output as a secret.
+
+## Offline recovery — keep a copy with the binary
+
+1. Before changing access, keep local console access, a separate hub operator login and a verified
+   binary. While the profile is not being renewed, run `sudo transwarp backup NAME /media/offline/NAME.tw`.
+   Repeat for each client. Use a long unique passphrase (minimum 12 bytes), prompted without echo
+   or supplied on stdin. Store it separately. The 0600 archive contains the local configuration **and
+   private key**, encrypted with AES-256-GCM and PBKDF2-SHA256. No hub policy, history or service unit
+   is included. Existing archives are never overwritten. Refresh backups after re-enrollment.
+2. If locked out, use the console. Stop the service or foreground process before recovery; avoid
+   running two machines with the same identity. On a trusted offline machine, run
+   `sudo transwarp restore /media/offline/NAME.tw`. Restore authenticates the archive and refuses
+   existing profile directories. Preserve any existing directory in protected root-only storage
+   before retrying. Do not restore keys suspected of compromise.
+3. Run `sudo transwarp profiles` and `sudo transwarp check NAME` (also `--exit hub` if intended).
+   Check configured addresses, prefixes, DNS reachability by prefix, IPv6 and exit eligibility.
+   These commands do not connect. They cannot verify live routing, firewall, DNS resolution, leaks,
+   expiry enforcement or revocation. Without an exit, non-mesh defaults remain local. With an exit,
+   IPv6 internet may be unavailable and specific local routes can still win. Only `.mesh` DNS is
+   assigned to the link; other queries may use local resolvers.
+4. A backup cannot undo revocation or extend a deadline. For stale, lost or compromised credentials,
+   use another admin or the local hub operator to revoke if needed and issue a fresh enrollment.
+   Use `sudo transwarp enroll -` on a trusted LAN. Reconnect only after verifying the intended
+   permissions; check `devices`, `services` and `admin history` when authorized.
 
 ## Build
 

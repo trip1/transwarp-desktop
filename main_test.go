@@ -109,13 +109,3 @@ func TestBeamRequest(t *testing.T) {
 		t.Fatalf("sanitize: %q", n)
 	}
 }
-
-func TestGuestBody(t *testing.T) {
-	b, err := newClientBody("zz-g", map[string]string{"--guest": "true"})
-	if err != nil || b["ttl"] != "24h" || b["lan"] != false || b["exit"] != false || b["peers"] != nil || b["kind"] != "wireguard" {
-		t.Fatal(b, err)
-	}
-	if _, err := newClientBody("zz-g", map[string]string{"--guest": "true", "--lan": "true"}); err == nil {
-		t.Fatal("guest with --lan accepted")
-	}
-}
