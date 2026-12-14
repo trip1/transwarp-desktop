@@ -23,7 +23,10 @@ const usage = `usage: transwarp COMMAND
   down | status | profiles
   check [NAME] [--exit NAME|none]         offline routing, DNS and IPv6 configuration
   backup NAME FILE | restore FILE         encrypted local profile, no overwrite
-  services | devices | wake NAME | speed
+  services [refresh]                      Bridge · hub TCP reachability, not application health
+  services host NAME | open NAME [--print]   open wakes a mapped host first; --print returns the URL instead of xdg-open
+  services favorite NAME on|off | category NAME LABEL|- | map NAME HOST|-    local; - clears
+  devices | wake NAME | speed
   beam send FILE PEER | beam receive [DIR]
   admin history | add NAME | set NAME --profile PROFILE [--service-grants a,b] [--admin-ttl D] [--apply]
   admin clients | add NAME [--nebula] [--lan] [--exit] [--peers] [--admin] [--groups a,b] [--ttl D] [--guest]
@@ -91,7 +94,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		switch cmd {
 		case "services":
-			return cmdServices(ctx, h)
+			return cmdServices(ctx, h, rest)
 		case "devices":
 			return cmdDevices(ctx, h)
 		}

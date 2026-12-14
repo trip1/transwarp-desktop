@@ -52,7 +52,10 @@ func hubCall(ctx context.Context, hub, method, path string, body any) ([]byte, e
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := hc.Do(req)
+	// A redirected directory response cannot authorize a launch or receive a wake request.
+	client := *hc
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -76,24 +79,27 @@ type device struct {
 	Online bool   `json:"online"`
 }
 
+type service struct {
+	Name   string `json:"name"`
+	URL    string `json:"url"`
+	Kind   string `json:"kind"`
+	Source string `json:"source"`
+}
+
 type directory struct {
 	Self struct {
 		Name          string   `json:"name"`
 		MeshIP        string   `json:"mesh_ip"`
 		Admin         bool     `json:"admin"`
+		LAN           *bool    `json:"lan"`
 		Shields       bool     `json:"shields"`
 		Profile       string   `json:"profile"`
 		ServiceGrants []string `json:"service_grants"`
 		AdminUntil    string   `json:"admin_until"`
 	} `json:"self"`
-	Devices  []device `json:"devices"`
-	Services []struct {
-		Name   string `json:"name"`
-		URL    string `json:"url"`
-		Kind   string `json:"kind"`
-		Source string `json:"source"`
-	} `json:"services"`
-	WoL []struct {
+	Devices  []device  `json:"devices"`
+	Services []service `json:"services"`
+	WoL      []struct {
 		Name string `json:"name"`
 	} `json:"wol"`
 }
@@ -105,20 +111,6 @@ func fetchDirectory(ctx context.Context, hub string) (directory, error) {
 		err = json.Unmarshal(b, &d)
 	}
 	return d, err
-}
-
-func cmdServices(ctx context.Context, hub string) error {
-	d, err := fetchDirectory(ctx, hub)
-	if err != nil {
-		return err
-	}
-	for _, s := range d.Services {
-		fmt.Printf("%-24s %-6s %s\n", safe(s.Name), safe(s.Kind), safe(s.URL))
-	}
-	if len(d.Services) == 0 {
-		fmt.Println("(no services)")
-	}
-	return nil
 }
 
 func cmdDevices(ctx context.Context, hub string) error {
@@ -147,8 +139,13 @@ func cmdDevices(ctx context.Context, hub string) error {
 	return nil
 }
 
+func wake(ctx context.Context, hub, name string) error {
+	_, err := hubCall(ctx, hub, "POST", "/v1/mesh/wol", map[string]string{"name": name})
+	return err
+}
+
 func cmdWake(ctx context.Context, hub, name string) error {
-	if _, err := hubCall(ctx, hub, "POST", "/v1/mesh/wol", map[string]string{"name": name}); err != nil {
+	if err := wake(ctx, hub, name); err != nil {
 		return err
 	}
 	fmt.Println("magic packet sent for", name)

@@ -56,6 +56,7 @@ type runState struct {
 	Iface       string    `json:"iface"`
 	MeshIP      string    `json:"mesh_ip"`
 	HubIP       string    `json:"hub_ip"`
+	HubID       string    `json:"hub_id,omitempty"`
 	Exit        string    `json:"exit"`
 	Skipped     []string  `json:"skipped_routes"`
 	Endpoint    string    `json:"endpoint,omitempty"`
@@ -356,6 +357,7 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 	}
 	if len(c.DNS) > 0 {
 		rs.HubIP = c.DNS[0].String()
+		rs.HubID = bridgeID(c.Peers[h].PublicKey)
 		setDNS(wgIface, c.DNS[0])
 	}
 	if s.ExpiresAt != nil {
@@ -744,7 +746,7 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 	defer teardown()
 	defer ctl.Stop()
 	ip, _, _ := strings.Cut(p.IP, "/")
-	rs := runState{PID: os.Getpid(), Name: s.Name, Kind: s.Kind, Iface: nebIface, MeshIP: ip, HubIP: p.DNS, Exit: "none"}
+	rs := runState{PID: os.Getpid(), Name: s.Name, Kind: s.Kind, Iface: nebIface, MeshIP: ip, HubIP: p.DNS, HubID: bridgeID(p.CAPEM), Exit: "none"}
 	for _, lh := range p.Lighthouses {
 		rs.Lighthouses = append(rs.Lighthouses, lh.IP)
 	}
