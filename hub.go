@@ -70,18 +70,7 @@ func hubCall(ctx context.Context, hub, method, path string, body any) ([]byte, e
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	// A redirected directory response cannot authorize a launch or receive a wake request.
-	client := *hc
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	// Do not reuse a connection bound to a previous tunnel.
-	if path == gatewayPath || ctx.Value(diagnosticTunnel{}) != nil {
-		if tr, ok := client.Transport.(*http.Transport); ok {
-			fresh := tr.Clone()
-			fresh.DisableKeepAlives = true
-			client.Transport = fresh
-		}
-	}
-	resp, err := client.Do(req)
+	resp, err := meshHTTP(path == gatewayPath || ctx.Value(diagnosticTunnel{}) != nil).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -102,6 +91,21 @@ func hubCall(ctx context.Context, hub, method, path string, body any) ([]byte, e
 		return nil, hubError{resp.StatusCode, fmt.Errorf("%s: HTTP %d %.200s", path, resp.StatusCode, msg)}
 	}
 	return b, err
+}
+
+func meshHTTP(freshTunnel bool) *http.Client {
+	// A redirected directory response cannot authorize a launch or receive a wake request.
+	client := *hc
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	// Do not reuse a connection bound to a previous tunnel.
+	if freshTunnel {
+		if tr, ok := client.Transport.(*http.Transport); ok {
+			fresh := tr.Clone()
+			fresh.DisableKeepAlives = true
+			client.Transport = fresh
+		}
+	}
+	return &client
 }
 
 type device struct {
@@ -281,16 +285,26 @@ func cmdBeamSend(ctx context.Context, file, peer string) error {
 	if err != nil {
 		return err
 	}
+	if err := beamTransfer(ctx, fh, ip, st.Size()); err != nil {
+		return err
+	}
+	fmt.Printf("beamed %s (%d bytes) to %s (%s)\n", filepath.Base(file), st.Size(), peer, ip)
+	return nil
+}
+
+func beamTransfer(ctx context.Context, fh *os.File, ip string, size int64) error {
 	conn, err := dialMesh(ctx, "tcp", net.JoinHostPort(ip, fmt.Sprint(beamPort)))
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
 	conn.SetDeadline(time.Now().Add(10 * time.Minute))
-	if _, err := io.WriteString(conn, beamRequest(ip, filepath.Base(file), st.Size())); err != nil {
+	if _, err := io.WriteString(conn, beamRequest(ip, filepath.Base(fh.Name()), size)); err != nil {
 		return err
 	}
-	if _, err := io.Copy(conn, fh); err != nil {
+	if _, err := io.CopyN(conn, fh, size); err != nil {
 		return err
 	}
 	line, err := readLine(conn)
@@ -298,9 +312,8 @@ func cmdBeamSend(ctx context.Context, file, peer string) error {
 		return fmt.Errorf("no response: %w", err)
 	}
 	if f := strings.Fields(line); len(f) < 2 || f[1] != "201" {
-		return fmt.Errorf("%s refused it: %s", peer, line)
+		return errors.New("Beam transfer refused")
 	}
-	fmt.Printf("beamed %s (%d bytes) to %s (%s)\n", filepath.Base(file), st.Size(), peer, ip)
 	return nil
 }
 

@@ -35,6 +35,7 @@ const usage = `usage: transwarp COMMAND
   engineering viewscreen RELAY READY [--wake HOST | --sent ID] [--print]
   devices | wake NAME | speed
   beam send FILE PEER | beam receive [DIR]
+  ` + cargoUsage + `
   admin history | add NAME | set NAME --profile PROFILE [--service-grants a,b] [--admin-ttl D] [--apply]
   admin clients | add NAME [--nebula] [--lan] [--exit] [--peers] [--admin] [--groups a,b] [--ttl D] [--guest]
         renew NAME [--ttl D] | revoke NAME | set NAME [--lan=B] [--exit=B] [--peers=B] [--admin=B] [--groups a,b]
@@ -126,6 +127,8 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		return cmdWake(ctx, h, rest[0])
+	case "cargo":
+		return cmdCargo(ctx, rest)
 	case "beam":
 		switch {
 		case len(rest) == 3 && rest[0] == "send":

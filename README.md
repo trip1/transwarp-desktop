@@ -44,6 +44,82 @@ transwarp beam receive [DIR]                       # listens on the tunnel addre
 - Nebula renews its cert/profile over the tunnel shortly after start and every 6 h (`/v1/mesh/nebula/renew`),
   reloading only when the profile changed.
 
+### Cargo Bay (regular user, not sudo)
+
+Restart `up` with the updated binary after upgrading: the public tunnel state now
+includes a fingerprint of the enrollment public key. Cargo uses only the active
+hub's directory listener on TCP 7453, binding both tunnel IP and interface. No
+redirects or LAN fallback. The hub operator grants LAN access and pins each
+member's public key in `DATA_DIR/mesh/cargo.json` (0600). All members share the
+configured roots. To expose a NAS, the operator mounts a **dedicated private**
+SMB or WebDAV export on the hub with the filesystem guarantees in gofire's
+`docs/cargo.md`. Clients take root labels, not URLs, mounts or NAS credentials.
+403 means denied; 404 means missing, disabled or an older hub. Check `roots` first.
+
+```sh
+transwarp cargo roots
+transwarp cargo list nas                 # repeat with a relative directory to browse
+transwarp cargo list nas reports
+transwarp cargo stat nas reports/a.pdf   # bytes and SHA-256
+transwarp cargo put ./a.pdf nas reports/a.pdf
+transwarp cargo get nas reports/b.pdf ./b.pdf
+transwarp cargo sync ./photos nas photos # manual recursive push, never a mirror
+transwarp cargo run                      # one pass, or use the background runner below
+transwarp cargo status                   # opaque job ID, state, bytes/total
+transwarp cargo cancel ID
+transwarp cargo retry ID                 # requeue, then run again
+transwarp cargo send ./a.pdf laptop      # immediate Beam, peer runs beam receive
+```
+
+`put`, `get`, `link` and `sync` print queued job IDs, **not completion**. Keep
+upload sources unchanged. Sync compares size and SHA-256, skips identical files,
+reports conflicts and unsupported entries, and still queues independent files.
+No deletes, overwrites, empty-directory creation, metadata copying or continuous
+watch of the source. Re-run the scan after an interruption. Remote paths are
+relative UTF-8 components separated by `/`; dot-prefixed entries, traversal,
+backslashes and controls are unsupported. Use ordinary single-link files, no
+symlinks or devices. Limit 1 GiB per file; Beam uses its existing 512 MiB limit,
+peer access rules and TCP 7449, without queuing or resume.
+
+For a login-session background worker, run once as the same user:
+
+```sh
+systemd-run --user --unit=transwarp-cargo --collect --property=Restart=on-failure /usr/local/bin/transwarp cargo run --watch
+# Stop just the worker:
+systemctl --user stop transwarp-cargo
+```
+
+Alternatively leave `transwarp cargo run --watch` running. The transient unit
+isn't installed at boot; start it again after logout or reboot. One runner per
+enrollment drains jobs serially, polling every five seconds, waiting for a tunnel
+and retrying network failures. Permanent failures need `retry` when idle. Cancel
+interrupts active requests but cannot undo a completed write. Status and retry
+use the active enrollment and hub only. An interrupted upload repeats `begin`;
+downloads resume from private partials and publish only after size and SHA-256
+verification. Chunks are at most 256 KiB. Linux needs `openat2`, `/proc` and a
+destination filesystem supporting `O_TMPFILE` and hard links. Choose a new file
+in an existing directory; allow space for both staging and the final copy.
+
+State lives under `${XDG_CONFIG_HOME:-$HOME/.config}/transwarp/cargo/` (private
+0700 directories, 0600 files). Pending jobs include paths and any share token;
+completed records discard them. Canceled partials remain for retry. Treat this
+as private data; with the runner stopped, removing the Cargo state directory
+forgets **all** local queues and partials, not already delivered files.
+
+```sh
+transwarp cargo clipboard put < note.txt  # explicitly send UTF-8, up to 64 KiB
+transwarp cargo clipboard get             # quoted on a terminal; raw when piped
+transwarp cargo share nas reports/a.pdf 900
+transwarp cargo link ./copy.pdf           # paste the link at the hidden prompt
+```
+
+Clipboard text is shared in hub memory for five minutes. No OS clipboard is
+read or written automatically. `share` prints a read-only `transwarp://cargo/…`
+link (60–3600 seconds, default 900); only paste it on the intended hub, never
+into an argument or log. `link` also accepts stdin and sends the token in a
+header, never the HTTP URL. Both members must remain eligible and the content
+unchanged. Use `run` before expiry; restarting the hub invalidates links.
+
 ### Smart Routing (opt-in per enrollment)
 
 ```sh

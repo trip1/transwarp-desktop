@@ -51,6 +51,8 @@ func hub() (string, error) {
 
 // runState is /run/transwarp/state.json (0644, no secrets): what status/services/beam/admin read from a running up.
 type runState struct {
+	EnrollmentID string `json:"enrollment_id,omitempty"`
+
 	Sites       []string  `json:"sites,omitempty"`
 	PID         int       `json:"pid"`
 	Name        string    `json:"name"`
@@ -443,7 +445,7 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 	if err := sourceRoutes(link, c.Address[0].Addr(), owned); err != nil {
 		return fmt.Errorf("source routes: %w", err)
 	}
-	rs := runState{PID: os.Getpid(), Name: s.Name, Kind: s.Kind, Iface: wgIface, MeshIP: c.Address[0].Addr().String(), Exit: "none"}
+	rs := runState{EnrollmentID: bridgeID(pk.PublicKey().String()), PID: os.Getpid(), Name: s.Name, Kind: s.Kind, Iface: wgIface, MeshIP: c.Address[0].Addr().String(), Exit: "none"}
 	logSkipped(skipped, &rs)
 	if useExit {
 		undo, err := a.installExit(link)
@@ -945,7 +947,11 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 	defer teardown()
 	defer ctl.Stop()
 	ip, _, _ := strings.Cut(p.IP, "/")
-	rs := runState{PID: os.Getpid(), Name: s.Name, Kind: s.Kind, Iface: nebIface, MeshIP: ip, HubIP: p.DNS, HubID: bridgeID(p.CAPEM), Exit: "none"}
+	pub, err := nebPublicKey(key)
+	if err != nil {
+		return err
+	}
+	rs := runState{EnrollmentID: bridgeID(pub), PID: os.Getpid(), Name: s.Name, Kind: s.Kind, Iface: nebIface, MeshIP: ip, HubIP: p.DNS, HubID: bridgeID(p.CAPEM), Exit: "none"}
 	for _, lh := range p.Lighthouses {
 		rs.Lighthouses = append(rs.Lighthouses, lh.IP)
 	}
@@ -1002,10 +1008,6 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 	writeState(rs)
 	fmt.Printf("%s up as %s (%s), exit %s. Ctrl-C or 'transwarp down' to stop.\n", nebIface, s.Name, ip, rs.Exit)
 
-	pub, err := nebPublicKey(key)
-	if err != nil {
-		return err
-	}
 	nextRenew := time.Now().Add(15 * time.Second) // like the app: once shortly after start, then every 6 h
 	var nextHosts time.Time
 	t := time.NewTicker(5 * time.Second)
