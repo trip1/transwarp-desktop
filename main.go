@@ -29,6 +29,8 @@ const usage = `usage: transwarp COMMAND
   services [refresh]                      Bridge · hub TCP reachability, not application health
   services host NAME | open NAME [--print]   open wakes a mapped host first; --print returns the URL instead of xdg-open
   services favorite NAME on|off | category NAME LABEL|- | map NAME HOST|-    local; - clears
+  engineering [refresh] | request HOST | approve ID --confirm | deny ID --confirm
+  engineering viewscreen RELAY READY [--wake HOST | --sent ID] [--print]
   devices | wake NAME | speed
   beam send FILE PEER | beam receive [DIR]
   admin history | add NAME | set NAME --profile PROFILE [--service-grants a,b] [--admin-ttl D] [--apply]
@@ -97,6 +99,8 @@ func run(ctx context.Context, args []string) error {
 		return cmdDiagnostics(ctx)
 	case "profiles":
 		return cmdProfiles()
+	case "engineering":
+		return cmdEngineering(ctx, rest)
 	case "services", "devices", "speed":
 		h, err := hub()
 		if err != nil {

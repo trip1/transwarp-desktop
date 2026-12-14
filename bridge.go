@@ -108,25 +108,35 @@ func wakeForService(ctx context.Context, hub string, s service, host string) err
 		return err
 	}
 	fmt.Fprintln(os.Stderr, "Wake sent · waiting for TCP from hub (Ctrl-C to cancel)")
+	if err := waitReady(ctx, hub, s.Name, true); err != nil {
+		return err
+	}
+	d, err := fetchDirectory(ctx, hub)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(d.Services, s) || d.wakeHost(bridgeID(host)) != host {
+		return errors.New("service or LAN access changed")
+	}
+	return nil
+}
+
+func waitReady(ctx context.Context, hub, name string, wait bool) error {
 	for {
-		status, err := fetchBridge(ctx, hub, s.Name)
+		status, err := fetchBridge(ctx, hub, name)
 		if err != nil {
 			return err
 		}
-		if len(status.Services) != 1 || status.Services[0].Name != s.Name {
+		if len(status.Services) != 1 || status.Services[0].Name != name {
 			return errors.New("service unavailable")
 		}
 		switch status.Services[0].State {
 		case "up":
-			d, err := fetchDirectory(ctx, hub)
-			if err != nil {
-				return err
-			}
-			if !slices.Contains(d.Services, s) || d.wakeHost(bridgeID(host)) != host {
-				return errors.New("service or LAN access changed")
-			}
 			return nil
 		case "down", "unknown":
+			if !wait {
+				return errors.New("service not ready")
+			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -210,7 +220,7 @@ func cmdServices(ctx context.Context, hub string, args []string) error {
 		fmt.Println(u.Hostname())
 		return nil
 	}
-	if !printOnly && (os.Geteuid() == 0 || os.Getuid() == 0) {
+	if !canOpen(printOnly) {
 		return errors.New("open as a desktop user or specify --print")
 	}
 	if p.Wake != "" {
@@ -218,14 +228,20 @@ func cmdServices(ctx context.Context, hub string, args []string) error {
 			return err
 		}
 	}
+	return openURL(ctx, s.URL, printOnly)
+}
+
+func canOpen(printOnly bool) bool { return printOnly || os.Geteuid() != 0 && os.Getuid() != 0 }
+
+func openURL(ctx context.Context, target string, printOnly bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if printOnly {
-		fmt.Println(s.URL)
+		fmt.Println(target)
 		return nil
 	}
-	return exec.CommandContext(ctx, "xdg-open", s.URL).Run()
+	return exec.CommandContext(ctx, "xdg-open", target).Run()
 }
 
 func (p *shortcut) edit(d directory, action, value string) error {

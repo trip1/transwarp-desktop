@@ -87,7 +87,14 @@ func hubCall(ctx context.Context, hub, method, path string, body any) ([]byte, e
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if resp.StatusCode/100 != 2 || path == gatewayPath && resp.StatusCode != http.StatusOK {
+	expected := 0
+	switch path {
+	case gatewayPath, engineeringPath, apath("engineering", "decision"):
+		expected = http.StatusOK
+	case engineeringPath + "/wake":
+		expected = http.StatusCreated
+	}
+	if resp.StatusCode/100 != 2 || expected != 0 && resp.StatusCode != expected {
 		msg := strings.TrimSpace(string(b))
 		if ra := resp.Header.Get("Retry-After"); ra != "" {
 			msg += " (retry after " + ra + "s)"

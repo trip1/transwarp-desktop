@@ -133,6 +133,43 @@ Bridge preferences under `${XDG_CONFIG_HOME:-$HOME/.config}/transwarp/`. Delete 
 RX/TX include all traffic on that tunnel device. Rates need consecutive samples on the
 same running interface within five minutes, without counter resets. `?` means unavailable.
 
+### Engineering: assisted wake and Viewscreen
+
+With the tunnel up, `transwarp engineering` or `transwarp engineering refresh` fetches a
+fresh snapshot. You see your requests; admins see all requests plus configured gofire,
+Proxmox, UniFi and Pi-hole status. Older hubs report Engineering unavailable. Nothing
+is cached, woken or opened by refresh.
+
+```sh
+transwarp devices                         # registered wake hosts
+transwarp engineering request pc          # full LAN access; returns a pending ID
+transwarp engineering refresh             # check actor, host, expiry and outcome
+# On another admin device, choose ONE after reviewing the request:
+transwarp engineering approve ID --confirm
+transwarp engineering deny ID --confirm
+```
+
+The hub can notify the owner privately via Warp if configured. Approve in Transwarp,
+not by replying to the message. Requests expire after five minutes. Approval asks the
+hub to send one magic packet; `sent` does not mean the desktop is ready. Refresh for
+`sent`, `denied` or `failed` before retrying. Direct `transwarp wake pc` is unchanged.
+
+```sh
+transwarp services                         # choose two exact visible service names
+transwarp engineering viewscreen relay desktop           # already ready: check once
+transwarp engineering viewscreen relay desktop --sent ID # your sent request; no second wake
+transwarp engineering viewscreen relay desktop --wake pc # explicit direct wake instead
+```
+
+`relay` must be a manually registered `viewscreen` HTTPS origin (root only, no credentials,
+query or fragment). For a separate relay, choose a service on the target desktop for
+`desktop`, not the relay itself. After a wake the CLI polls Bridge for that service's TCP
+readiness from the hub (60-second command limit; Ctrl-C cancels waiting, not a sent wake).
+It rechecks both directory entries and any wake permission before opening `/?role=control`
+with `xdg-open`. Add `--print` to print the URL instead (required as root); it still performs
+any requested wake and readiness checks. Sign in to Viewscreen normally. No room, token
+or server override is passed, and a successful handoff does not verify a remote session.
+
 ### As a service
 
 ```sh
