@@ -271,6 +271,31 @@ Refresh the routing selection before its 24-hour limit. Use direct authorized LA
 DNS, mesh services, admin, internet defaults and enrollment don't fail over. Existing
 connections may need restarting. If rollback fails the tunnel stops.
 
+#### Isolated Linux packet check
+
+From a trusted checkout with a warm module cache, TUN, iproute2, nftables,
+util-linux and permission to create network namespaces:
+
+```sh
+GOPROXY=off GOMAXPROCS=2 mise exec go@1.27.4 -- go test -p 1 -count=1 \
+  -timeout=80s -run '^TestIsolatedNebula$' -v \
+  -exec "sudo -n unshare -n -- env ZZ_LAN_TEST=client GOMAXPROCS=2 TMPDIR=${TMPDIR:-/tmp}" .
+```
+
+Only the test binary runs privileged. Four anonymous namespaces start with
+loopback alone; veths, forwarding and masquerade exist only inside the lab.
+Disposable `zz-*` certificates and two Nebula lighthouses exercise the Linux
+planner, bound gateway probes, certificate check and live route reload. The
+HTTP gateway replies are fixtures with real TCP readiness checks. Poll time is
+advanced in ten-second steps, not a wall-clock failover measurement.
+
+Observed at the independent target `192.168.7.9`: primary `172.17.1.1`,
+standby `172.17.2.1` after primary loss, then primary after recovery. Policy
+mismatch and standby loss disarm the pair. With the primary LAN route missing,
+standby works at 290 seconds but not 300; restoring the route restores access.
+The mesh stays on primary and no default or extra LAN prefix is added. This
+checks client expiry, not gofire's gateway filter, enrollment or control HA.
+
 ### Astrometrics
 
 With the tunnel up, run `transwarp diagnostics` again to compare samples. It binds to the

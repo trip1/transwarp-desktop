@@ -15,7 +15,7 @@ import (
 )
 
 func TestNebulaGateway(t *testing.T) {
-	s := saved{Kind: "nebula", MeshIP: "10.9.1.2", Nebula: json.RawMessage(`{"ip":"10.9.1.2/16","dns":"10.8.0.1","lighthouses":[{"ip":"10.9.0.1"},{"ip":"10.9.0.2"}],"routes":[{"cidr":"10.8.0.0/16","via":"10.9.0.1"},{"cidr":"192.168.7.0/24","via":"10.9.0.1"},{"cidr":"0.0.0.0/0","via":"10.9.0.1"}]}`)}
+	s := saved{Kind: "nebula", MeshIP: "10.8.1.2", Nebula: json.RawMessage(`{"ip":"10.9.1.2/16","dns":"10.8.0.1","lighthouses":[{"ip":"10.9.0.1"},{"ip":"10.9.0.2"}],"routes":[{"cidr":"10.8.0.0/16","via":"10.9.0.1"},{"cidr":"192.168.7.0/24","via":"10.9.0.1"},{"cidr":"0.0.0.0/0","via":"10.9.0.1"}]}`)}
 	var grants routingGrants
 	if err := json.Unmarshal([]byte(`{"lan":true,"routing":{"mesh_routes":["10.8.0.0/16"],"lan_routes":["192.168.7.0/24"]}}`), &grants); err != nil {
 		t.Fatal(err)
@@ -30,7 +30,7 @@ func TestNebulaGateway(t *testing.T) {
 	old, dir := hc, runDir
 	defer func() { hc, runDir = old, dir }()
 	runDir = t.TempDir()
-	rs := runState{MeshIP: s.MeshIP, HubIP: plan.Hub.String(), Iface: nebIface}
+	rs := runState{MeshIP: "10.9.1.2", HubIP: plan.Hub.String(), Iface: nebIface}
 	healthy := true
 	hc = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		role, ready := "standby", true
@@ -39,7 +39,7 @@ func TestNebulaGateway(t *testing.T) {
 		} else if r.URL.Hostname() != "10.9.0.2" {
 			t.Fatal(r.URL)
 		}
-		b, _ := json.Marshal(gatewayReply{Role: role, Primary: plan.Primary, Standby: "10.9.0.2", Client: s.MeshIP, Policy: strings.Repeat("f", 64), LAN: grants.Routing.LAN, Ready: &ready})
+		b, _ := json.Marshal(gatewayReply{Role: role, Primary: plan.Primary, Standby: "10.9.0.2", Client: rs.MeshIP, Policy: strings.Repeat("f", 64), LAN: grants.Routing.LAN, Ready: &ready})
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(b)))}, nil
 	})}
 	g := gateway{routePlan: plan}

@@ -357,7 +357,7 @@ func planRoutes(s saved, c routing, n network) (a routePlan, err error) {
 		}
 	}
 	if c.Failover {
-		if c.Mode != "away" || c.Auto || g == nil || g.LAN == nil || !*g.LAN || len(lan) == 0 || s.MeshIP != self.String() {
+		if c.Mode != "away" || c.Auto || g == nil || g.LAN == nil || !*g.LAN || len(lan) == 0 || s.MeshIP == "" {
 			return a, errors.New("--failover requires fixed away with --refresh and full LAN access")
 		}
 		if err := a.gatewayRoutes(lan, mesh, self); err != nil {

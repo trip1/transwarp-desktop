@@ -939,6 +939,31 @@ func nebPublicKey(keyPEM []byte) (string, error) {
 	return base64.StdEncoding.EncodeToString(k.PublicKey().Bytes()), nil
 }
 
+func (g *gateway) bindNebula(ctl *nebula.Control, c *config.C, key []byte, skip map[string]bool) {
+	g.certified = func(ip string) bool {
+		h := ctl.GetHostInfoByVpnAddr(netip.MustParseAddr(ip), false)
+		if h == nil || h.Cert == nil || h.Cert.Expired(time.Now()) {
+			return false
+		}
+		for _, l := range g.LAN {
+			if !slices.Contains(h.Cert.UnsafeNetworks(), l) {
+				return false
+			}
+		}
+		return true
+	}
+	g.apply = func(ip string) error {
+		conf, e := nebulaConfig(g.via(ip), string(key), "", skip)
+		if e != nil {
+			return e
+		}
+		if r := c.ReloadConfigString(conf); r.Err != nil || r.Failed || r.RestartRequired {
+			return errors.New("Nebula gateway reload failed")
+		}
+		return nil
+	}
+}
+
 func upNebula(ctx context.Context, s saved, key []byte, exit string, local []netip.Addr, a activeRouting) error {
 	var p nebProfile
 	if err := json.Unmarshal(s.Nebula, &p); err != nil {
@@ -1048,28 +1073,7 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 	}
 	g := gateway{routePlan: a.routePlan}
 	probes := g.ticks(&rs)
-	g.certified = func(ip string) bool {
-		h := ctl.GetHostInfoByVpnAddr(netip.MustParseAddr(ip), false)
-		if h == nil || h.Cert == nil || h.Cert.Expired(time.Now()) {
-			return false
-		}
-		for _, l := range g.LAN {
-			if !slices.Contains(h.Cert.UnsafeNetworks(), l) {
-				return false
-			}
-		}
-		return true
-	}
-	g.apply = func(ip string) error {
-		conf, e := nebulaConfig(g.via(ip), string(key), "", skip)
-		if e != nil {
-			return e
-		}
-		if r := c.ReloadConfigString(conf); r.Err != nil || r.Failed || r.RestartRequired {
-			return errors.New("Nebula gateway reload failed")
-		}
-		return nil
-	}
+	g.bindNebula(ctl, c, key, skip)
 	a.started()
 	rs.reconnected(a.reconnectStart)
 	writeState(rs)
