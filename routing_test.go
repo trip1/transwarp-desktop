@@ -9,8 +9,84 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/vishvananda/netlink"
 )
+
+func TestNebulaHomeRanking(t *testing.T) {
+	s := saved{Kind: "nebula", Nebula: json.RawMessage(`{"ip":"10.90.1.2/16","dns":"10.89.0.1","preferred_ranges":["10.0.0.0/8","192.168.0.0/16","0.0.0.0/0"],"routes":[{"cidr":"10.89.0.0/16","via":"10.90.0.1"},{"cidr":"10.0.0.0/16","via":"10.90.0.1"},{"cidr":"10.90.1.0/24","via":"10.90.0.1"}]}`)}
+	for _, mode := range []string{"home", "away", ""} {
+		var p nebProfile
+		if mode == "" {
+			if err := json.Unmarshal(s.Nebula, &p); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			a, err := planRoutes(s, routing{Mode: mode, Trust: "pin"}, network{ID: "pin"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p = a.Neb
+		}
+		conf, err := nebulaConfig(p, "KEY", "", nil)
+		var cfg struct {
+			Ranges []string `json:"preferred_ranges"`
+		}
+		if err != nil || json.Unmarshal([]byte(conf), &cfg) != nil {
+			t.Fatal(err, conf)
+		}
+		want := ""
+		if mode == "home" {
+			want = "10.0.0.0/16"
+		}
+		if strings.Join(cfg.Ranges, ",") != want {
+			t.Errorf("%q: preferred %v, want %q", mode, cfg.Ranges, want)
+		}
+	}
+}
+
+func TestNebulaRoam(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		old := currentNetwork
+		defer func() { currentNetwork = old }()
+		n := network{underlay: []string{"eth0", "192.168.1.2"}}
+		currentNetwork = func(context.Context, bool) (network, error) { return n, nil }
+		s := saved{Kind: "nebula"}
+		events := make(chan netlink.RouteUpdate)
+		count := 0
+		a := activeRouting{events: events, rebind: func() { count++ }}
+		ctx := context.Background()
+		var err error
+		a.routePlan, err = a.evaluate(ctx, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = a.changed(ctx, s, true); err != nil || count != 0 {
+			t.Fatal("setup churn", err, count)
+		}
+		n.underlay = []string{"wifi", "192.168.1.2"}
+		go func() { events <- netlink.RouteUpdate{}; events <- netlink.RouteUpdate{} }()
+		if err = a.changed(ctx, s, true); err != nil || count != 1 {
+			t.Fatal("move", err, count)
+		}
+		if err = a.changed(ctx, s, true); err != nil || count != 1 {
+			t.Fatal("duplicate", err, count)
+		}
+		n.underlay = []string{"wifi", "192.168.1.3"}
+		if err = a.changed(ctx, s, true); err != nil || count != 2 {
+			t.Fatal("address", err, count)
+		}
+	})
+}
+
+func TestTravelStillRequiresMonitor(t *testing.T) {
+	a := activeRouting{routePlan: routePlan{Mode: "full", Travel: "lan0"}, config: routing{Mode: "full", Travel: "lan0"}}
+	if a.changed(context.Background(), saved{Kind: "wireguard"}, false) == nil {
+		t.Fatal("lost travel guard")
+	}
+}
 
 func TestSmartRouting(t *testing.T) {
 	old, oldRun := etcDir, runDir

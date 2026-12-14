@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,11 +126,33 @@ func TestDiagnostics(t *testing.T) {
 	}
 }
 
+func TestNebulaPath(t *testing.T) {
+	for _, tc := range []struct {
+		remote string
+		relay  bool
+		want   string
+	}{
+		{"8.8.8.8:4242", false, "direct WAN"}, {"10.0.0.4:4242", false, "direct LAN"}, {"10.1.1.4:4242", false, "unknown"}, {"100.64.0.1:4242", false, "unknown"}, {"", true, "relay"}, {"8.8.8.8:4242", true, "unknown"}, {"", false, "unknown"},
+	} {
+		p := nebProfile{preferred: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/16")}}
+		remote, _ := netip.ParseAddrPort(tc.remote)
+		h := p.host(remote)
+		h.Addrs = []string{"hub"}
+		if tc.relay {
+			h.Relays = []string{"via"}
+		}
+		r := runState{Kind: "nebula", HubIP: "hub", Hosts: []nebHost{h}}
+		if got, _ := pathName(r.hubPath()); got != tc.want {
+			t.Errorf("%+v got %s", tc, got)
+		}
+	}
+}
+
 func TestRoutedHubPath(t *testing.T) {
 	p := nebProfile{DNS: "10.8.0.1", Routes: []nebRoute{{"10.8.0.0/16", "10.9.0.1"}, {"0.0.0.0/0", "10.9.0.3"}}}
 	r := runState{Kind: "nebula", HubIP: p.DNS, Hosts: []nebHost{{Addrs: []string{"10.9.0.1"}, Remote: "192.0.2.1:4242"}}}
 	r.HubVia = p.hubVia(r.HubIP)
-	if r.hubPath() != 1 {
+	if got, _ := pathName(r.hubPath()); got != "direct WAN" {
 		t.Fatal("missing routed hub peer")
 	}
 }

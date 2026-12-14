@@ -74,7 +74,12 @@ type runState struct {
 	Expires     string    `json:"expires,omitempty"`
 }
 
+func (p nebProfile) host(remote netip.AddrPort) nebHost {
+	return nebHost{Remote: remote.String(), LAN: slices.ContainsFunc(p.preferred, func(prefix netip.Prefix) bool { return prefix.Contains(remote.Addr().Unmap()) })}
+}
+
 type nebHost struct {
+	LAN    bool     `json:"lan,omitempty"`
 	Name   string   `json:"name"`
 	Addrs  []string `json:"addrs"`
 	Remote string   `json:"remote"`
@@ -160,12 +165,17 @@ func cmdUp(ctx context.Context, name, exit string) error {
 		return err
 	}
 	var events chan netlink.RouteUpdate
-	if c.Travel != "" || c.Mode != "" && c.Mode != "full" && c.Mode != "privacy" {
+	required := c.needsMonitor()
+	if required || s.Kind == "nebula" {
 		watch, stop := context.WithCancel(ctx)
 		defer stop()
 		events = make(chan netlink.RouteUpdate, 64)
 		if err := netlink.RouteSubscribe(events, watch.Done()); err != nil {
-			return fmt.Errorf("network monitoring: %w", err)
+			if required {
+				return fmt.Errorf("network monitoring: %w", err)
+			}
+			fmt.Fprintln(os.Stderr, "Nebula roaming unavailable:", err)
+			events = nil
 		}
 	}
 	var last time.Time
@@ -174,6 +184,9 @@ func cmdUp(ctx context.Context, name, exit string) error {
 		var local []netip.Addr
 		if c.Mode == "" {
 			local = localAddrs()
+			if events != nil {
+				a.routePlan, _ = a.evaluate(ctx, s)
+			}
 		} else {
 			a.routePlan, err = a.evaluate(ctx, s)
 			if err != nil {
@@ -772,7 +785,7 @@ type nebProfile struct {
 	Relays          []string         `json:"relays"`
 	Routes          []nebRoute       `json:"routes"`
 	DNS             string           `json:"dns"`
-	PreferredRanges []string         `json:"preferred_ranges"`
+	preferred       []netip.Prefix   // derived locally; never use legacy preferred_ranges
 	FirewallInbound []map[string]any `json:"firewall_inbound"`
 	Exits           []nebExit        `json:"exits"`
 }
@@ -859,8 +872,8 @@ func nebulaConfig(p nebProfile, keyPEM, exitIP string, skip map[string]bool) (st
 		"firewall":        map[string]any{"outbound": []any{anyRule}, "inbound": inbound},
 		"logging":         map[string]any{"level": "warning"},
 	}
-	if len(p.PreferredRanges) > 0 {
-		cfg["preferred_ranges"] = p.PreferredRanges
+	if len(p.preferred) > 0 {
+		cfg["preferred_ranges"] = p.preferred
 	}
 	b, err := json.Marshal(cfg)
 	return string(b), err
@@ -949,6 +962,7 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 	}
 	defer teardown()
 	defer ctl.Stop()
+	a.rebind = ctl.RebindUDPServer
 	ip, _, _ := strings.Cut(p.IP, "/")
 	pub, err := nebPublicKey(key)
 	if err != nil {
@@ -1046,7 +1060,7 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 				continue
 			}
 			seen[h.LocalIndex] = true
-			nh := nebHost{Remote: h.CurrentRemote.String()}
+			nh := p.host(h.CurrentRemote)
 			if h.Cert != nil {
 				nh.Name = h.Cert.Name()
 			}
@@ -1186,9 +1200,11 @@ func cmdStatus(ctx context.Context) error {
 			lh[a] = true
 		}
 		for _, h := range r.Hosts {
-			path := "direct " + h.Remote
-			if len(h.Relays) > 0 {
-				path = "relayed via " + strings.Join(h.Relays, ",")
+			path, _ := pathName(h.path())
+			if path == "relay" {
+				path += " via " + strings.Join(h.Relays, ",")
+			} else if h.Remote != "" && h.Remote != (netip.AddrPort{}).String() {
+				path += " " + h.Remote
 			}
 			role := "peer"
 			if len(h.Addrs) > 0 && lh[h.Addrs[0]] {

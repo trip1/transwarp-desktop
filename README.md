@@ -145,6 +145,18 @@ If re-enrolling under the same name, select again or switch off. Failed previews
   Add `--auto` for Home ↔ Away only. Netlink route changes trigger a debounced recheck;
   a changed mode reconnects, conflicts or rapid flapping stop the tunnel. Without `--auto`,
   losing Home trust stops rather than switching. Full and Privacy never switch to split.
+- **Nebula roaming (Phase 3):** only trusted Home ranks enrolled private LAN routes
+  as `preferred_ranges`, excluding hub/overlay routes and respecting refreshed LAN grants.
+  Other modes and legacy profiles ignore broad enrollment preferences. This changes only
+  endpoint order, not routes, peer discovery, relay eligibility, access or MTU (1300).
+  Linux batches netlink route events for one second and compares default routes and
+  local link addresses. A changed underlay in the same mode calls `RebindUDPServer`:
+  Nebula v1.12.0's Linux socket rebind is a no-op, but it advertises to lighthouses and
+  triggers peer rediscovery on subsequent sends, including via relay. Native
+  `TryPromoteBest` retries direct candidates with traffic, not an idle probe loop.
+  No guarantee of direct connectivity or recovery time. `go test -run 'TestNebula'`
+  checks generated configuration, synthetic network changes and hostmap classification
+  offline; physical roaming and relay recovery remain unmeasured.
 - **gaming** keeps enrolled direct WireGuard host routes ahead of hub ranges and Nebula's
   native direct paths. No new peers or guaranteed direct connectivity. **battery** slows
   WireGuard ladder checks and Nebula hostmap snapshots, not keepalives or renewal.
@@ -276,7 +288,9 @@ replies). Minimum 0; all failed scores 0, one reply or unsupported is N/A. No IC
 loss is inferred. HTTP probe loss counts missing or invalid small replies, not lost packets.
 The transport is WireGuard/UDP or Nebula/UDP. Hub path requires a small reply: WireGuard
 uses a direct UDP endpoint; Nebula uses the latest hostmap for the hub or its routed
-next hop. Missing or ambiguous evidence (including both remote and relay) is unknown.
+next hop. `status` and diagnostics distinguish direct LAN (trusted preferred range),
+  direct WAN (global unicast outside private and carrier-shared ranges), and relay.
+  Missing or ambiguous evidence (including both remote and relay) is unknown.
 This describes the hub, not traffic to other peers or the internet exit.
 
 Each row includes the latest timings observed by `up`, not a new event per sample:

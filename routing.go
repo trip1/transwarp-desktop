@@ -40,12 +40,14 @@ type routing struct {
 }
 
 type network struct {
-	Links  map[netip.Prefix]string
-	ID     string
-	Routes []netip.Prefix
+	underlay []string
+	Links    map[netip.Prefix]string
+	ID       string
+	Routes   []netip.Prefix
 }
 
 type routePlan struct {
+	underlay         []string
 	Travel, From, To string
 	Sites            []site
 	Mode, Exit       string
@@ -274,6 +276,7 @@ func planRoutes(s saved, c routing, n network) (a routePlan, err error) {
 			}
 			a.Exit = ip
 		}
+		overlay := a.Routes
 		routes := p.Routes
 		p.Routes = nil
 		for _, r := range routes {
@@ -295,6 +298,10 @@ func planRoutes(s saved, c routing, n network) (a routePlan, err error) {
 				return a, errors.New("Nebula route not in current grants; renew enrollment")
 			}
 			if a.Mode == "home" && !dst.Contains(a.Hub) && !covers(mesh, dst) {
+				// Rank only enrolled LANs, before Home drops their tunnel routes.
+				if (g == nil || *g.LAN && covers(lan, dst)) && !slices.ContainsFunc(overlay, dst.Overlaps) && !slices.ContainsFunc(mesh, dst.Overlaps) && !slices.Contains(p.preferred, dst) {
+					p.preferred = append(p.preferred, dst)
+				}
 				continue
 			}
 			a.Routes = append(a.Routes, dst)
@@ -379,6 +386,7 @@ var currentNetwork = func(ctx context.Context, trust bool) (network, error) {
 			continue
 		}
 		if r.Dst == nil || r.Dst.String() == "0.0.0.0/0" || r.Dst.String() == "::/0" {
+			n.underlay = append(n.underlay, fmt.Sprintf("%d/%d/%s/%s/%d", r.Family, r.LinkIndex, r.Gw, r.Src, r.Priority))
 			if r.Gw.To4() != nil && (gateway.Gw == nil || gateway.Priority > r.Priority) {
 				gateway = r
 			}
@@ -395,6 +403,10 @@ var currentNetwork = func(ctx context.Context, trust bool) (network, error) {
 			}
 		}
 	}
+	for _, ip := range localAddrs() {
+		n.underlay = append(n.underlay, ip.String())
+	}
+	slices.Sort(n.underlay)
 	if !trust || gateway.Gw == nil {
 		return n, nil
 	}
@@ -674,6 +686,7 @@ func strictExit(link netlink.Link, dns netip.Addr) (func(), error) {
 }
 
 type activeRouting struct {
+	rebind         func()
 	reconnectStart time.Time
 	routePlan
 	config routing
@@ -687,39 +700,61 @@ func (a activeRouting) evaluate(ctx context.Context, s saved) (routePlan, error)
 	if err != nil {
 		return routePlan{}, err
 	}
+	if a.config.Mode == "" {
+		return routePlan{underlay: n.underlay}, nil
+	}
 	next, err := planRoutes(s, a.config, n)
+	next.underlay = n.underlay
 	if err != nil {
 		return next, err
 	}
 	return next, next.checkDNS()
 }
 
-func (a activeRouting) changed(ctx context.Context, s saved, ok bool) error {
-	if !ok {
-		return errors.New("network monitoring stopped")
-	}
-	// Collapse an address/route burst, including our own link setup, into one snapshot.
+func (c routing) needsMonitor() bool {
+	return c.Travel != "" || c.Mode != "" && c.Mode != "full" && c.Mode != "privacy"
+}
+
+func (a *activeRouting) changed(ctx context.Context, s saved, ok bool) error {
+	// Bound the debounce so continuous events cannot starve routing checks.
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
-	for {
+	for ok {
 		select {
 		case <-ctx.Done():
 			return nil
-		case _, ok := <-a.events:
-			if !ok {
-				return errors.New("network monitoring stopped")
-			}
+		case _, ok = <-a.events:
 		case <-timer.C:
-			next, err := a.evaluate(ctx, s)
-			if err != nil {
-				return err
+			var underlay []string
+			if a.config.needsMonitor() {
+				next, err := a.evaluate(ctx, s)
+				if err != nil {
+					return err
+				}
+				if next.Mode != a.Mode {
+					return errTransition
+				}
+				underlay = next.underlay
+			} else {
+				n, err := currentNetwork(ctx, false)
+				if err != nil {
+					return nil
+				}
+				underlay = n.underlay
 			}
-			if next.Mode != a.Mode {
-				return errTransition
+			if a.rebind != nil && !slices.Equal(a.underlay, underlay) {
+				a.underlay = underlay
+				a.rebind()
 			}
 			return nil
 		}
 	}
+	if a.config.needsMonitor() {
+		return errors.New("network monitoring stopped")
+	}
+	a.events = nil
+	fmt.Fprintln(os.Stderr, "Nebula roaming unavailable: network monitoring stopped")
+	return nil
 }
 func (a activeRouting) installExit(link netlink.Link) (func(), error) {
 	if a.Mode == "" {

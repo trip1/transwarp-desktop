@@ -235,6 +235,27 @@ func (p nebProfile) hubVia(ip string) string {
 	return via
 }
 
+func (h nebHost) path() int {
+	remote, err := netip.ParseAddrPort(h.Remote)
+	if len(h.Relays) > 0 {
+		if h.Remote == "" || h.Remote == (netip.AddrPort{}).String() {
+			return 2
+		}
+		return 0
+	}
+	ip := remote.Addr().Unmap()
+	if err != nil || remote.Port() == 0 || !ip.IsGlobalUnicast() || ip.Zone() != "" {
+		return 0
+	}
+	if h.LAN && ip.IsPrivate() {
+		return 3
+	}
+	if ip.IsPrivate() || netip.MustParsePrefix("100.64.0.0/10").Contains(ip) {
+		return 0
+	}
+	return 4
+}
+
 func (r runState) hubPath() int {
 	if r.Kind == "wireguard" {
 		if r.Endpoint != "" {
@@ -251,14 +272,12 @@ func (r runState) hubPath() int {
 		if !slices.Contains(host.Addrs, peer) {
 			continue
 		}
-		remote, err := netip.ParseAddrPort(host.Remote)
-		direct := err == nil && remote.Port() != 0 && remote.Addr().IsGlobalUnicast()
-		if path != 0 || direct == (len(host.Relays) > 0) {
-			return 0 // ambiguous hostmap or no usable path
+		if path != 0 {
+			return 0
 		}
-		path = 2
-		if direct {
-			path = 1
+		path = host.path()
+		if path == 0 {
+			return 0
 		}
 	}
 	return path
@@ -270,6 +289,10 @@ func pathName(path int) (string, string) {
 		return "direct", "D"
 	case 2:
 		return "relay", "R"
+	case 3:
+		return "direct LAN", "L"
+	case 4:
+		return "direct WAN", "W"
 	}
 	return "unknown", "?"
 }
@@ -329,7 +352,7 @@ func diagnosticHistory(r runState, s sample) error {
 		}
 		fmt.Printf("%-16s %s\n", label, bars.String())
 	}
-	fmt.Println("Path (D direct, R relay):", paths)
+	fmt.Println("Path (D direct, L direct LAN, W direct WAN, R relay):", paths)
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
