@@ -19,9 +19,11 @@ import (
 )
 
 type routingGrants struct {
-	LAN     *bool `json:"lan"`
-	Exit    *bool `json:"exit"`
-	Routing *struct {
+	sites     []site
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	LAN       *bool      `json:"lan"`
+	Exit      *bool      `json:"exit"`
+	Routing   *struct {
 		Mesh []string `json:"mesh_routes"`
 		LAN  []string `json:"lan_routes"`
 		DNS  string   `json:"filtered_dns"`
@@ -29,6 +31,8 @@ type routingGrants struct {
 }
 
 type routing struct {
+	Travel, From, To                   string
+	Sites                              []site `json:",omitempty"`
 	Mode, Enrollment, Trust, Alternate string
 	Auto, Failover                     bool
 	Grants                             *routingGrants
@@ -36,20 +40,23 @@ type routing struct {
 }
 
 type network struct {
+	Links  map[netip.Prefix]string
 	ID     string
 	Routes []netip.Prefix
 }
 
 type routePlan struct {
-	Mode, Exit string
-	Routes     []netip.Prefix
-	Hub, DNS   netip.Addr
-	WG         wgConf
-	Neb        nebProfile
-	Primary    string
-	LAN        []netip.Prefix
-	HubPeer    int
-	ValidUntil time.Time
+	Travel, From, To string
+	Sites            []site
+	Mode, Exit       string
+	Routes           []netip.Prefix
+	Hub, DNS         netip.Addr
+	WG               wgConf
+	Neb              nebProfile
+	Primary          string
+	LAN              []netip.Prefix
+	HubPeer          int
+	ValidUntil       time.Time
 }
 
 func (a routePlan) String() string {
@@ -61,6 +68,15 @@ func (a routePlan) String() string {
 		exit += " · LAN failover via " + a.Primary + " (primary)"
 	}
 	scope := "~mesh"
+	if a.Travel != "" {
+		exit += " · router " + a.Travel + " from " + a.From + " to " + a.To
+	}
+	for _, v := range a.Sites {
+		exit += " · " + v.Name + " " + v.CIDR + " via " + v.Router
+		if v.Domain != "" {
+			scope += " ~" + v.Domain
+		}
+	}
 	if a.Mode == "privacy" {
 		scope = "exclusive static DNS required"
 	}
@@ -197,7 +213,7 @@ func planRoutes(s saved, c routing, n network) (a routePlan, err error) {
 			}
 			if i == h && len(mesh) > 0 {
 				for _, r := range mesh {
-					if !r.Contains(a.Hub) && !r.Contains(self) && !slices.Contains(orig, r) && !r.IsSingleIP() {
+					if !r.Contains(a.Hub) && !r.Contains(self) && !slices.Contains(orig, r) && !r.IsSingleIP() && (!a.Hub.Is4() || r != nebOverlay(a.Hub)) {
 						return a, errors.New("unrelated mesh range; verify the directory or use enrolled routes")
 					}
 					for _, l := range lan {
@@ -297,15 +313,29 @@ func planRoutes(s saved, c routing, n network) (a routePlan, err error) {
 	if g != nil && a.Exit != "" && (g.Exit == nil || !*g.Exit) {
 		return a, errors.New("directory does not authorize exit")
 	}
+	if len(c.Sites) > 0 || c.Travel != "" || c.From != "" || c.To != "" {
+		if err := a.federate(s, c, n, lan); err != nil {
+			return a, err
+		}
+	}
+	if c.Failover || len(c.Sites) > 0 {
+		a.ValidUntil = c.Updated.Add(24 * time.Hour)
+		if s.ExpiresAt != nil {
+			exp, _ := time.Parse(time.RFC3339, *s.ExpiresAt)
+			if exp.Before(a.ValidUntil) {
+				a.ValidUntil = exp
+			}
+		}
+		if g != nil && g.ExpiresAt != nil && g.ExpiresAt.Before(a.ValidUntil) {
+			a.ValidUntil = *g.ExpiresAt
+		}
+		if !time.Now().Before(a.ValidUntil) {
+			return a, errors.New("routing approval expired")
+		}
+	}
 	if c.Failover {
 		if c.Mode != "away" || c.Auto || g == nil || g.LAN == nil || !*g.LAN || len(lan) == 0 || s.MeshIP != self.String() {
 			return a, errors.New("--failover requires fixed away with --refresh and full LAN access")
-		}
-		a.ValidUntil = c.Updated.Add(24 * time.Hour)
-		if s.ExpiresAt != nil {
-			if exp, _ := time.Parse(time.RFC3339, *s.ExpiresAt); exp.Before(a.ValidUntil) {
-				a.ValidUntil = exp
-			}
 		}
 		if err := a.gatewayRoutes(lan, mesh, self); err != nil {
 			return a, err
@@ -325,7 +355,7 @@ func planRoutes(s saved, c routing, n network) (a routePlan, err error) {
 	if a.Exit == "" {
 		for _, r := range a.Routes {
 			for _, local := range n.Routes {
-				if local.Overlaps(r) {
+				if local.Bits() > 0 && local.Overlaps(r) {
 					return a, fmt.Errorf("%s overlaps visited %s; refusing split tunnel to prevent local impersonation; change networks or use an authorized full exit", r, local)
 				}
 			}
@@ -342,6 +372,7 @@ var currentNetwork = func(ctx context.Context, trust bool) (network, error) {
 	if err != nil {
 		return n, err
 	}
+	n.Links = make(map[netip.Prefix]string)
 	var gateway netlink.Route
 	for _, r := range routes {
 		if r.Table != unix.RT_TABLE_MAIN {
@@ -359,6 +390,9 @@ var currentNetwork = func(ctx context.Context, trust bool) (network, error) {
 		}
 		if dst, e := netip.ParsePrefix(r.Dst.String()); e == nil {
 			n.Routes = append(n.Routes, dst)
+			if link != nil && r.Scope == netlink.SCOPE_LINK && r.Gw == nil {
+				n.Links[dst] = link.Attrs().Name
+			}
 		}
 	}
 	if !trust || gateway.Gw == nil {
@@ -439,7 +473,7 @@ func directoryGrants(ctx context.Context, r runState) (*routingGrants, error) {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	d, err := fetchDirectory(context.WithValue(ctx, diagnosticTunnel{}, r), r.HubIP)
-	if err != nil || d.Self.Name != r.Name || d.Self.MeshIP != r.MeshIP || d.Self.Routing == nil {
+	if err != nil || d.Self.Name != r.Name || d.Self.MeshIP != r.MeshIP || d.Self.Routing == nil || d.Self.ExpiresAt != nil && !time.Now().Before(*d.Self.ExpiresAt) {
 		return nil, errors.New("no matching routing directory; check connectivity and update the hub")
 	}
 	if d.Self.LAN != nil && !*d.Self.LAN {
@@ -449,16 +483,17 @@ func directoryGrants(ctx context.Context, r runState) (*routingGrants, error) {
 			}
 		}
 	}
+	d.Self.sites = d.Sites
 	return &d.Self.routingGrants, nil
 }
 
 func cmdRouting(ctx context.Context, args []string) error {
-	f, pos, err := flags(args, "--apply", "--trust-current", "--auto", "--alternate=", "--refresh", "--failover")
+	f, pos, err := flags(args, "--apply", "--trust-current", "--auto", "--alternate=", "--refresh", "--failover", "--sites=", "--travel=", "--from=", "--to=")
 	if err != nil || len(pos) != 2 || !validName(pos[0]) {
 		return errors.New(usage)
 	}
 	for k, v := range f {
-		if k != "--alternate" && v != "true" {
+		if v == "" || !slices.Contains([]string{"--alternate", "--sites", "--travel", "--from", "--to"}, k) && v != "true" {
 			return errors.New(usage)
 		}
 	}
@@ -478,7 +513,7 @@ func cmdRouting(ctx context.Context, args []string) error {
 		}
 		return nil
 	}
-	c := routing{Mode: pos[1], Enrollment: enrollment(s, key), Auto: f["--auto"] == "true", Alternate: f["--alternate"], Failover: f["--failover"] == "true"}
+	c := routing{Travel: f["--travel"], From: f["--from"], To: f["--to"], Mode: pos[1], Enrollment: enrollment(s, key), Auto: f["--auto"] == "true", Alternate: f["--alternate"], Failover: f["--failover"] == "true"}
 	n, err := currentNetwork(ctx, c.Auto || c.Mode == "home")
 	if err != nil {
 		return err
@@ -495,6 +530,15 @@ func cmdRouting(ctx context.Context, args []string) error {
 			return err
 		}
 		c.Updated = time.Now()
+	}
+	if names, ok := f["--sites"]; ok {
+		if c.Grants == nil {
+			return errors.New("--sites requires --refresh")
+		}
+		c.Sites, err = selectSites(c.Grants.sites, strings.Split(names, ","))
+		if err != nil {
+			return err
+		}
 	}
 	a, err := planRoutes(s, c, n)
 	if err != nil {
@@ -523,7 +567,7 @@ func cmdRouting(ctx context.Context, args []string) error {
 
 // resolved's ~. can lose to more specific domains. Require a static, exclusive
 // libc resolver instead of editing the host's DNS or silently falling back.
-func exclusiveDNS(dns netip.Addr, resolv, nss string) bool {
+func onlyResolver(dns netip.Addr, resolv string) bool {
 	found := false
 	for _, line := range strings.Split(resolv, "\n") {
 		line, _, _ = strings.Cut(line, "#")
@@ -535,11 +579,14 @@ func exclusiveDNS(dns netip.Addr, resolv, nss string) bool {
 			found = true
 		}
 	}
+	return found
+}
+func exclusiveDNS(dns netip.Addr, resolv, nss string) bool {
 	for _, line := range strings.Split(nss, "\n") {
 		line, _, _ = strings.Cut(line, "#")
 		f := strings.Fields(line)
 		if len(f) > 0 && f[0] == "hosts:" {
-			return found && strings.Join(f[1:], " ") == "files dns"
+			return onlyResolver(dns, resolv) && strings.Join(f[1:], " ") == "files dns"
 		}
 	}
 	return false
@@ -683,15 +730,32 @@ func (a activeRouting) installExit(link netlink.Link) (func(), error) {
 	}
 	return strictExit(link, dns)
 }
-func (a activeRouting) applyDNS(ctx context.Context, rs *runState, hub netip.Addr) error {
+func (a activeRouting) confirm(ctx context.Context, rs *runState) error {
 	if a.config.Grants != nil {
 		fresh, err := directoryGrants(ctx, *rs)
 		if err != nil {
 			return err
 		}
+		if len(a.Sites) > 0 {
+			var names []string
+			for _, v := range a.Sites {
+				names = append(names, v.Name)
+			}
+			selected, e := selectSites(fresh.sites, names)
+			if e != nil || !slices.Equal(selected, a.Sites) {
+				return errors.New("site approval changed; refresh again")
+			}
+		}
+		fresh.sites = nil
 		if !reflect.DeepEqual(fresh, a.config.Grants) {
 			return errors.New("routing grants changed; preview again with --refresh")
 		}
+	}
+	return nil
+}
+func (a activeRouting) applyDNS(ctx context.Context, rs *runState, hub netip.Addr) error {
+	if err := a.confirm(ctx, rs); err != nil {
+		return err
 	}
 	if a.Mode != "" {
 		rs.Routing = a.routePlan.String()
@@ -699,7 +763,19 @@ func (a activeRouting) applyDNS(ctx context.Context, rs *runState, hub netip.Add
 	if a.Mode == "privacy" {
 		return a.checkDNS()
 	}
-	err := setDNS(rs.Iface, hub)
+	var domains []string
+	for _, v := range a.Sites {
+		if v.Domain != "" {
+			domains = append(domains, "~"+v.Domain)
+		}
+	}
+	err := setDNS(rs.Iface, hub, domains...)
+	if len(domains) > 0 {
+		if err != nil {
+			return fmt.Errorf("site split DNS requires systemd-resolved: %w", err)
+		}
+		return a.verifySiteDNS(ctx)
+	}
 	if a.Mode == "hotel" && err != nil {
 		return fmt.Errorf("hotel requires working systemd-resolved for mesh names: %w", err)
 	}

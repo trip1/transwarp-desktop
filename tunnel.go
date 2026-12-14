@@ -51,6 +51,7 @@ func hub() (string, error) {
 
 // runState is /run/transwarp/state.json (0644, no secrets): what status/services/beam/admin read from a running up.
 type runState struct {
+	Sites       []string  `json:"sites,omitempty"`
 	PID         int       `json:"pid"`
 	Name        string    `json:"name"`
 	Kind        string    `json:"kind"`
@@ -155,7 +156,7 @@ func cmdUp(ctx context.Context, name, exit string) error {
 		return err
 	}
 	var events chan netlink.RouteUpdate
-	if c.Mode != "" && c.Mode != "full" && c.Mode != "privacy" {
+	if c.Travel != "" || c.Mode != "" && c.Mode != "full" && c.Mode != "privacy" {
 		watch, stop := context.WithCancel(ctx)
 		defer stop()
 		events = make(chan netlink.RouteUpdate, 64)
@@ -346,7 +347,22 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 		}
 		return fmt.Errorf("create %s: %w", wgIface, err)
 	}
-	defer teardown()
+	if len(a.Sites) > 0 {
+		// Federation never owns other tunnels or legacy exit/source rules.
+		defer func() {
+			if l, e := netlink.LinkByName(wgIface); e == nil {
+				if err := netlink.LinkDel(l); err != nil {
+					fmt.Fprintln(os.Stderr, "remove travel link:", err)
+					return
+				}
+			}
+			if r, e := readState(); e == nil && r.PID == os.Getpid() {
+				os.Remove(statePath())
+			}
+		}()
+	} else {
+		defer teardown()
+	}
 	wg, err := wgctrl.New()
 	if err != nil {
 		return err
@@ -394,6 +410,20 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 	if err := wg.ConfigureDevice(wgIface, cfg); err != nil {
 		return err
 	}
+	if a.Travel != "" {
+		if err := guardTravel(); err != nil {
+			return err
+		}
+		defer func() {
+			if e := netlink.LinkSetDown(link); e != nil {
+				fmt.Fprintln(os.Stderr, "retaining travel guard:", e)
+				return
+			}
+			if e := nft(travelDelete); e != nil {
+				fmt.Fprintln(os.Stderr, e)
+			}
+		}()
+	}
 	if err := netlink.LinkSetUp(link); err != nil {
 		return err
 	}
@@ -422,6 +452,13 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 			return fmt.Errorf("exit routing: %w", err)
 		}
 		rs.Exit = c.Peers[h].Name
+		if a.Travel != "" {
+			undo, err := a.travelReturns()
+			defer undo()
+			if err != nil {
+				return err
+			}
+		}
 	}
 	if len(c.DNS) > 0 {
 		rs.HubIP = c.DNS[0].String()
@@ -432,6 +469,38 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 	}
 	if s.ExpiresAt != nil {
 		rs.Expires = *s.ExpiresAt
+	}
+	var renew, expires <-chan time.Time
+	if len(a.Sites) > 0 {
+		if _, err := a.evaluate(ctx, s); err != nil {
+			return err
+		}
+		if a.Travel != "" {
+			if err := nft(a.travelRules()); err != nil {
+				return err
+			}
+		} else {
+			peer := wgtypes.PeerConfig{PublicKey: cfg.Peers[h].PublicKey, UpdateOnly: true}
+			for _, v := range a.Sites {
+				p, _ := v.prefix()
+				peer.AllowedIPs = append(peer.AllowedIPs, *ipnet(p))
+			}
+			if err := wg.ConfigureDevice(wgIface, wgtypes.Config{Peers: []wgtypes.PeerConfig{peer}}); err != nil {
+				return err
+			}
+			for _, dst := range peer.AllowedIPs {
+				if err := netlink.RouteAdd(&netlink.Route{LinkIndex: link.Attrs().Index, Dst: &dst, Scope: netlink.SCOPE_LINK}); err != nil {
+					return fmt.Errorf("site route %s: %w", dst.String(), err)
+				}
+			}
+		}
+		for _, v := range a.Sites {
+			rs.Sites = append(rs.Sites, v.Name)
+		}
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		renew = ticker.C
+		expires = time.After(time.Until(a.ValidUntil))
 	}
 	g := gateway{routePlan: a.routePlan}
 	g.apply = g.wireguard(wg.ConfigureDevice)
@@ -483,6 +552,21 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 		case <-probes:
 			if err := g.poll(ctx, &rs, time.Now().Round(0)); err != nil {
 				return err
+			}
+			continue
+		case <-expires:
+			return errors.New("site approval expired; refresh again")
+		case <-renew:
+			if err := a.confirm(ctx, &rs); err != nil {
+				return err
+			}
+			if err := a.verifySiteDNS(ctx); err != nil {
+				return err
+			}
+			if a.Travel != "" {
+				if err := nft(a.travelLease()); err != nil {
+					return err
+				}
 			}
 			continue
 		case <-t.C:
@@ -583,12 +667,12 @@ func exitRules(fam int) []*netlink.Rule {
 }
 
 // setDNS points systemd-resolved at the hub for ~mesh on the link; deleting the link reverts it.
-func setDNS(iface string, hub netip.Addr) error {
+func setDNS(iface string, hub netip.Addr, domains ...string) error {
 	if _, err := exec.LookPath("resolvectl"); err != nil {
 		fmt.Printf("warning: no systemd-resolved (resolvectl): *.mesh names won't resolve; use %s as DNS for them\n", hub)
 		return err
 	}
-	for _, a := range [][]string{{"dns", iface, hub.String()}, {"domain", iface, "~mesh"}} {
+	for _, a := range [][]string{{"dns", iface, hub.String()}, append([]string{"domain", iface, "~mesh"}, domains...)} {
 		if b, err := exec.Command("resolvectl", a...).CombinedOutput(); err != nil {
 			fmt.Printf("warning: resolvectl %s: %v %s\n", strings.Join(a, " "), err, strings.TrimSpace(string(b)))
 			return err
@@ -634,6 +718,9 @@ func cmdDown() error {
 		}
 		if alive(r.PID) {
 			return fmt.Errorf("pid %d did not stop", r.PID)
+		}
+		if len(r.Sites) > 0 {
+			return nil
 		}
 	}
 	// A crashed strict exit leaves its unreachable guard in place until explicit down.

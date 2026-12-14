@@ -74,7 +74,7 @@ func hubCall(ctx context.Context, hub, method, path string, body any) ([]byte, e
 	client := *hc
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	// Do not reuse a connection bound to a previous tunnel.
-	if path == gatewayPath {
+	if path == gatewayPath || ctx.Value(diagnosticTunnel{}) != nil {
 		if tr, ok := client.Transport.(*http.Transport); ok {
 			fresh := tr.Clone()
 			fresh.DisableKeepAlives = true
@@ -120,7 +120,8 @@ type service struct {
 }
 
 type directory struct {
-	Self struct {
+	Sites []site `json:"sites"`
+	Self  struct {
 		Name   string `json:"name"`
 		MeshIP string `json:"mesh_ip"`
 		Admin  bool   `json:"admin"`

@@ -88,6 +88,76 @@ are kept, for up to 24 hours; activation rechecks them through the matching tunn
 If stale, refresh again (use `off` then the original exit if necessary). No inferred LAN,
 DNS filter or automatic backup gateway by default. `check` and previews don't test live connectivity.
 
+### Federation: private sites (opt-in WireGuard)
+
+Start the enrolled tunnel first. Both endpoints need current **full LAN** access.
+The operator must approve each disjoint private IPv4 subnet on the primary hub,
+pinning the travel router's enrolled public key. Discovery alone changes nothing.
+
+```sh
+sudo transwarp sites                 # approved routes, conflicts, DNS, handshake and peer totals
+sudo transwarp sites --rates         # two directory samples, not a bandwidth probe
+sudo transwarp routing laptop away --refresh --sites cabin,lake       # preview
+sudo transwarp routing laptop away --refresh --sites cabin,lake --apply
+sudo transwarp down
+sudo transwarp up laptop
+```
+
+RX/TX are hub counters for the **whole router**, not per site or LAN device.
+Missing data is unavailable; resets have no rate. A recent handshake is not a LAN
+health check. Older hubs without sites grant none. Fixed Away only, no failover,
+automatic switching or alternate gateway. Site routes are added to the enrolled
+primary only after live confirmation. Overlaps (even local host routes), changed
+approvals or a failed recheck stop activation or tear down the tunnel. Approval
+is checked every 30 seconds and expires by 24 hours or enrollment expiry, whichever
+comes first. Refresh and restart to renew. To deselect, save Away without `--sites`
+or `routing NAME off --apply` and restart.
+
+For sites with DNS, use systemd-resolved's `127.0.0.53` stub and reserve the
+site suffix exclusively for Transwarp. `~cabin.home.arpa` goes to **hub MagicDNS**,
+not directly to the displayed LAN DNS server. No public resolver fallback is
+configured. Don't use private names disconnected or in apps bypassing system DNS.
+Sites aren't exits. Outside federation use `up NAME --exit hub` or an enrolled
+Nebula exit name after switching Smart Routing off.
+
+#### Travel router setup
+
+Use a dedicated Linux router with kernel WireGuard, nftables (`nft`), IPv4
+forwarding enabled by the operator, and a trusted LAN on a separate interface.
+Configure LAN addresses, DHCP/default gateway or return routes, anti-spoofing,
+host input firewall and normal local internet/NAT yourself. Keep forwarding to
+other tunnels and untrusted networks blocked, including during initial enrollment
+and when disconnected. Existing firewall drops still win. The CLI never changes
+sysctls, DHCP, host input rules or WAN NAT. Reserve `tw0` and `inet tw_travel`.
+
+Example: the hub approves `cabin` (`192.168.77.0/24`) for `zz-travel`.
+Connect that profile normally, then in another shell choose **one**:
+
+```sh
+# Local internet; only the named devices may reach this part of the home LAN.
+sudo transwarp routing zz-travel away --refresh --sites cabin --travel br-lan \
+  --from 192.168.77.9/32,192.168.77.53/32 --to 10.0.1.0/24 --apply
+# Or use the enrolled and currently authorized home exit (router itself too).
+sudo transwarp routing zz-travel full --refresh --sites cabin --travel br-lan \
+  --from 192.168.77.9/32,192.168.77.53/32 --to 10.0.1.0/24,internet --apply
+sudo transwarp down
+sudo transwarp up zz-travel
+```
+
+Omit `--apply` to preview. Each site must be directly attached on that interface;
+never route your own site through the tunnel. `--from` also selects which LAN
+devices authorized callers can reach via the hub (include the site DNS server if
+behind the router). Use `/32` for individual devices. LAN-initiated traffic is
+SNATed to this enrollment and subject to its Shields policy; replies are stateful.
+Full requires `internet` and blocks other devices' tunnel access, not a second
+local breakout. No IPv6 forwarding through the tunnel. The dedicated nft table
+starts closed; its interface permission times out within 60 seconds without renewal.
+Normal stop or failed startup removes the table and owned routes. After a hard kill,
+run `down`, inspect `nft list table inet tw_travel` and remove that reserved table
+only if it's this instance's leftover; check strict table 51822 for leftover LAN
+routes before restarting. `go test -run TestFederation` exercises the directory,
+selection and forwarding rules fixture without touching interfaces or firewalls.
+
 ### LAN gateway failover (optional)
 
 With this profile connected to the healthy primary, in another terminal:

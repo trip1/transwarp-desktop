@@ -22,6 +22,8 @@ const usage = `usage: transwarp COMMAND
   daemon [NAME] [--exit NAME|none]        same as up, for the systemd unit
   routing NAME home|away|full|hotel|privacy|gaming|battery|emergency|off
           [--trust-current] [--auto] [--alternate VALUE] [--refresh] [--failover] [--apply]
+          [--sites NAME[,NAME...]] [--travel IFACE --from CIDRS --to CIDRS[,internet]]
+  sites [--rates]
   down | status | profiles
   diagnostics                            Astrometrics · check active tunnel and show trends
   check [NAME] [--exit NAME|none]         offline routing, DNS and IPv6 configuration
@@ -86,6 +88,8 @@ func run(ctx context.Context, args []string) error {
 			return checkProfile(ctx, name, f["--exit"])
 		}
 		return cmdUp(ctx, name, f["--exit"])
+	case "sites":
+		return cmdSites(ctx, rest)
 	case "routing":
 		return cmdRouting(ctx, rest)
 	case "down":
