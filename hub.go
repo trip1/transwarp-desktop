@@ -73,13 +73,21 @@ func hubCall(ctx context.Context, hub, method, path string, body any) ([]byte, e
 	// A redirected directory response cannot authorize a launch or receive a wake request.
 	client := *hc
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	// Do not reuse a connection bound to a previous tunnel.
+	if path == gatewayPath {
+		if tr, ok := client.Transport.(*http.Transport); ok {
+			fresh := tr.Clone()
+			fresh.DisableKeepAlives = true
+			client.Transport = fresh
+		}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if resp.StatusCode/100 != 2 {
+	if resp.StatusCode/100 != 2 || path == gatewayPath && resp.StatusCode != http.StatusOK {
 		msg := strings.TrimSpace(string(b))
 		if ra := resp.Header.Get("Retry-After"); ra != "" {
 			msg += " (retry after " + ra + "s)"

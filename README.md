@@ -86,7 +86,32 @@ Use `--refresh` when WireGuard enrollment has only a default route: first connec
 an authorized hub exit, then preview and save from another terminal. Only routing grants
 are kept, for up to 24 hours; activation rechecks them through the matching tunnel.
 If stale, refresh again (use `off` then the original exit if necessary). No inferred LAN,
-DNS filter or automatic backup gateway. `check` and previews don't test live connectivity.
+DNS filter or automatic backup gateway by default. `check` and previews don't test live connectivity.
+
+### LAN gateway failover (optional)
+
+With this profile connected to the healthy primary, in another terminal:
+
+```sh
+sudo transwarp routing laptop away --refresh --failover          # preview
+sudo transwarp routing laptop away --refresh --failover --apply  # save; restart up/daemon
+transwarp status                                                # primary only, armed, or standby
+sudo transwarp routing laptop away --refresh --apply             # disable; restart again
+```
+
+Requires fixed Away (no `--auto`), full LAN access and non-overlapping private IPv4
+routes. WireGuard needs a distinct enrolled peer with its own key, endpoint and `/32`,
+not another hub endpoint. Nebula needs a second enrolled lighthouse whose live
+certificate includes the LAN subnets. No new peers or certificates are provisioned here.
+
+Both gateways must first agree on identity, policy and routes and report ready. The
+client polls through the tunnel every 10 seconds. Three consecutive primary transport
+failures or not-ready replies move only those LAN prefixes; three healthy replies move
+them back. Lost standby, denied access, disagreement, stale checks or five minutes
+without a healthy pair restore primary-only routing. Reconnects learn the pair anew.
+Refresh the routing selection before its 24-hour limit. Use direct authorized LAN IPs:
+DNS, mesh services, admin, internet defaults and enrollment don't fail over. Existing
+connections may need restarting. If rollback fails the tunnel stops.
 
 ### Astrometrics
 

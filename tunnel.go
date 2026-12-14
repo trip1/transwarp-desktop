@@ -60,6 +60,7 @@ type runState struct {
 	HubID       string    `json:"hub_id,omitempty"`
 	Exit        string    `json:"exit"`
 	Routing     string    `json:"routing,omitempty"`
+	Gateway     string    `json:"gateway,omitempty"`
 	Skipped     []string  `json:"skipped_routes"`
 	Endpoint    string    `json:"endpoint,omitempty"`
 	Lighthouses []string  `json:"lighthouses,omitempty"`
@@ -375,12 +376,18 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 		if err != nil {
 			return fmt.Errorf("peer %s: %w", p.Name, err)
 		}
+		if a.Primary != "" && ppk == pk.PublicKey() {
+			return errors.New("self in gateway peer list")
+		}
 		pc := wgtypes.PeerConfig{PublicKey: ppk, PersistentKeepaliveInterval: &ka, ReplaceAllowedIPs: true}
 		for _, a := range p.AllowedIPs {
 			pc.AllowedIPs = append(pc.AllowedIPs, *ipnet(a))
 		}
 		if p.Endpoint != "" {
 			pc.Endpoint, _ = net.ResolveUDPAddr("udp", p.Endpoint)
+			if a.Primary != "" && (pc.Endpoint == nil || pc.Endpoint.Port == 0 || !pc.Endpoint.IP.IsGlobalUnicast()) {
+				return errors.New("invalid gateway profile endpoint")
+			}
 		}
 		cfg.Peers = append(cfg.Peers, pc)
 	}
@@ -426,6 +433,9 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 	if s.ExpiresAt != nil {
 		rs.Expires = *s.ExpiresAt
 	}
+	g := gateway{routePlan: a.routePlan}
+	g.apply = g.wireguard(wg.ConfigureDevice)
+	probes := g.ticks(&rs)
 	// Endpoint ladder over the UDP rungs. ponytail: the wss:// relay rung is skipped (needs the WS bridge from
 	// gofire's meshup); add it when a desktop sits behind UDP-blocking networks.
 	var ladder []string
@@ -467,6 +477,11 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 			return nil
 		case _, ok := <-a.events:
 			if err := a.changed(ctx, s, ok); err != nil {
+				return err
+			}
+			continue
+		case <-probes:
+			if err := g.poll(ctx, &rs, time.Now().Round(0)); err != nil {
 				return err
 			}
 			continue
@@ -873,6 +888,30 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 			return err
 		}
 	}
+	g := gateway{routePlan: a.routePlan}
+	probes := g.ticks(&rs)
+	g.certified = func(ip string) bool {
+		h := ctl.GetHostInfoByVpnAddr(netip.MustParseAddr(ip), false)
+		if h == nil || h.Cert == nil || h.Cert.Expired(time.Now()) {
+			return false
+		}
+		for _, l := range g.LAN {
+			if !slices.Contains(h.Cert.UnsafeNetworks(), l) {
+				return false
+			}
+		}
+		return true
+	}
+	g.apply = func(ip string) error {
+		conf, e := nebulaConfig(g.via(ip), string(key), "", skip)
+		if e != nil {
+			return e
+		}
+		if r := c.ReloadConfigString(conf); r.Err != nil || r.Failed || r.RestartRequired {
+			return errors.New("Nebula gateway reload failed")
+		}
+		return nil
+	}
 	writeState(rs)
 	fmt.Printf("%s up as %s (%s), exit %s. Ctrl-C or 'transwarp down' to stop.\n", nebIface, s.Name, ip, rs.Exit)
 
@@ -890,6 +929,11 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 			return nil
 		case _, ok := <-a.events:
 			if err := a.changed(ctx, s, ok); err != nil {
+				return err
+			}
+			continue
+		case <-probes:
+			if err := g.poll(ctx, &rs, time.Now().Round(0)); err != nil {
 				return err
 			}
 			continue
@@ -921,10 +965,23 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 			rs.Hosts = append(rs.Hosts, nh)
 		}
 		if time.Now().After(nextRenew) && rs.HubIP != "" {
-			ns, err := renewNebula(ctx, rs.HubIP, pub, s)
+			renewCtx := ctx
+			var cancel context.CancelFunc
+			if probes != nil {
+				renewCtx, cancel = context.WithTimeout(context.WithValue(ctx, diagnosticTunnel{}, rs), 4*time.Second)
+			}
+			ns, err := renewNebula(renewCtx, rs.HubIP, pub, s)
+			if cancel != nil {
+				cancel()
+			}
 			wait := renewEvery
 			switch {
 			case err != nil:
+				if denied, ok := err.(hubError); probes != nil && ok && (denied.status == 401 || denied.status == 403) {
+					if e := g.update(&rs, false); e != nil {
+						return e
+					}
+				}
 				fmt.Printf("%s nebula renew: %v (retry in 10 min)\n", time.Now().Format(time.TimeOnly), err)
 				wait = 10 * time.Minute
 			case string(ns.Nebula) != string(s.Nebula):
@@ -939,10 +996,19 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 						return errors.New("renewal changed routing; verify grants and reconnect")
 					}
 					np = fresh.Neb
+					if probes != nil {
+						// Renewal installs primary routes. Never carry trust across profiles.
+						g = gateway{routePlan: fresh, apply: g.apply, certified: g.certified}
+						rs.Gateway = "primary only"
+					}
 				}
 				nconf, err := nebulaConfig(np, string(key), exitIP, skip)
 				if err == nil {
-					if r := c.ReloadConfigString(nconf); r.Err != nil {
+					r := c.ReloadConfigString(nconf)
+					if probes != nil && (r.Err != nil || r.Failed || r.RestartRequired) {
+						return errors.New("Nebula gateway renewal reload failed")
+					}
+					if r.Err != nil {
 						err = r.Err
 					}
 				}
@@ -950,6 +1016,9 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 					err = saveProfile(ns, nil)
 				}
 				if err != nil {
+					if probes != nil {
+						return err
+					}
 					fmt.Println("nebula renew: apply:", err)
 				} else {
 					s, p = ns, np
@@ -1004,6 +1073,9 @@ func cmdStatus(ctx context.Context) error {
 	fmt.Printf("%s up: %s %s (%s), hub %s, exit %s, pid %d\n", r.Iface, r.Kind, r.Name, r.MeshIP, r.HubIP, r.Exit, r.PID)
 	if r.Routing != "" {
 		fmt.Println(safe(r.Routing))
+	}
+	if r.Gateway != "" {
+		fmt.Println("LAN gateway:", safe(r.Gateway))
 	}
 	if r.Expires != "" {
 		fmt.Println("expires:", r.Expires)

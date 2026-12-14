@@ -21,7 +21,7 @@ const usage = `usage: transwarp COMMAND
   up [NAME] [--exit NAME|none]            bring the tunnel up (foreground; Ctrl-C or 'down' stops it)
   daemon [NAME] [--exit NAME|none]        same as up, for the systemd unit
   routing NAME home|away|full|hotel|privacy|gaming|battery|emergency|off
-          [--trust-current] [--auto] [--alternate VALUE] [--refresh] [--apply]
+          [--trust-current] [--auto] [--alternate VALUE] [--refresh] [--failover] [--apply]
   down | status | profiles
   diagnostics                            Astrometrics · check active tunnel and show trends
   check [NAME] [--exit NAME|none]         offline routing, DNS and IPv6 configuration

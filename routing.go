@@ -30,7 +30,7 @@ type routingGrants struct {
 
 type routing struct {
 	Mode, Enrollment, Trust, Alternate string
-	Auto                               bool
+	Auto, Failover                     bool
 	Grants                             *routingGrants
 	Updated                            time.Time
 }
@@ -46,12 +46,19 @@ type routePlan struct {
 	Hub, DNS   netip.Addr
 	WG         wgConf
 	Neb        nebProfile
+	Primary    string
+	LAN        []netip.Prefix
+	HubPeer    int
+	ValidUntil time.Time
 }
 
 func (a routePlan) String() string {
 	exit := "split"
 	if a.Exit != "" {
 		exit = "IPv4 via " + a.Exit + ", IPv6 tunnel or blocked"
+	}
+	if a.Primary != "" {
+		exit += " · LAN failover via " + a.Primary + " (primary)"
 	}
 	scope := "~mesh"
 	if a.Mode == "privacy" {
@@ -219,6 +226,7 @@ func planRoutes(s saved, c routing, n network) (a routePlan, err error) {
 			return a, errors.New("missing split routes; use --refresh while connected through the enrolled hub exit")
 		}
 		a.WG = w
+		a.HubPeer = h
 	case "nebula":
 		var p nebProfile
 		if json.Unmarshal(s.Nebula, &p) != nil {
@@ -288,6 +296,20 @@ func planRoutes(s saved, c routing, n network) (a routePlan, err error) {
 	}
 	if g != nil && a.Exit != "" && (g.Exit == nil || !*g.Exit) {
 		return a, errors.New("directory does not authorize exit")
+	}
+	if c.Failover {
+		if c.Mode != "away" || c.Auto || g == nil || g.LAN == nil || !*g.LAN || len(lan) == 0 || s.MeshIP != self.String() {
+			return a, errors.New("--failover requires fixed away with --refresh and full LAN access")
+		}
+		a.ValidUntil = c.Updated.Add(24 * time.Hour)
+		if s.ExpiresAt != nil {
+			if exp, _ := time.Parse(time.RFC3339, *s.ExpiresAt); exp.Before(a.ValidUntil) {
+				a.ValidUntil = exp
+			}
+		}
+		if err := a.gatewayRoutes(lan, mesh, self); err != nil {
+			return a, err
+		}
 	}
 	a.DNS = a.Hub
 	if a.Mode == "privacy" {
@@ -431,7 +453,7 @@ func directoryGrants(ctx context.Context, r runState) (*routingGrants, error) {
 }
 
 func cmdRouting(ctx context.Context, args []string) error {
-	f, pos, err := flags(args, "--apply", "--trust-current", "--auto", "--alternate=", "--refresh")
+	f, pos, err := flags(args, "--apply", "--trust-current", "--auto", "--alternate=", "--refresh", "--failover")
 	if err != nil || len(pos) != 2 || !validName(pos[0]) {
 		return errors.New(usage)
 	}
@@ -456,7 +478,7 @@ func cmdRouting(ctx context.Context, args []string) error {
 		}
 		return nil
 	}
-	c := routing{Mode: pos[1], Enrollment: enrollment(s, key), Auto: f["--auto"] == "true", Alternate: f["--alternate"]}
+	c := routing{Mode: pos[1], Enrollment: enrollment(s, key), Auto: f["--auto"] == "true", Alternate: f["--alternate"], Failover: f["--failover"] == "true"}
 	n, err := currentNetwork(ctx, c.Auto || c.Mode == "home")
 	if err != nil {
 		return err
