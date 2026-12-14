@@ -21,6 +21,7 @@ const usage = `usage: transwarp COMMAND
   up [NAME] [--exit NAME|none]            bring the tunnel up (foreground; Ctrl-C or 'down' stops it)
   daemon [NAME] [--exit NAME|none]        same as up, for the systemd unit
   down | status | profiles
+  diagnostics                            Astrometrics · check active tunnel and show trends
   check [NAME] [--exit NAME|none]         offline routing, DNS and IPv6 configuration
   backup NAME FILE | restore FILE         encrypted local profile, no overwrite
   services [refresh]                      Bridge · hub TCP reachability, not application health
@@ -85,6 +86,11 @@ func run(ctx context.Context, args []string) error {
 		return cmdDown()
 	case "status":
 		return cmdStatus(ctx)
+	case "diagnostics":
+		if len(rest) != 0 {
+			return errors.New("usage: transwarp diagnostics")
+		}
+		return cmdDiagnostics(ctx)
 	case "profiles":
 		return cmdProfiles()
 	case "services", "devices", "speed":

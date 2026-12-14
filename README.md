@@ -26,6 +26,7 @@ it, transwarp warns and you can still use `10.89.0.1` as DNS for `.mesh`.
 sudo transwarp enroll 'transwarp://enroll?u=...'   # or: ... | sudo transwarp enroll -   (keeps it off argv)
 sudo transwarp up [NAME] [--exit NAME|none]       # foreground; Ctrl-C or `sudo transwarp down`
 transwarp status                                   # sudo for WireGuard peer stats
+transwarp diagnostics                              # Astrometrics; Ctrl-C to cancel
 transwarp devices | services | speed | wake NAME
 transwarp beam send FILE PEER                      # PEER = directory name or mesh IP
 transwarp beam receive [DIR]                       # listens on the tunnel address :7449 only
@@ -42,6 +43,26 @@ transwarp beam receive [DIR]                       # listens on the tunnel addre
   uses the tunnel for them (source policy rule).
 - Nebula renews its cert/profile over the tunnel shortly after start and every 6 h (`/v1/mesh/nebula/renew`),
   reloading only when the profile changed.
+
+### Astrometrics
+
+With the tunnel up, run `transwarp diagnostics` again to compare samples. It binds to the
+tunnel interface and address, never changes routes or MTU, and stops within 25 seconds.
+Both engines use HTTP (the embedded Nebula control is in the separate `up` process).
+One active check asks the hub to resolve `example.com` and connect to `1.1.1.1:443`.
+These test the hub, not desktop DNS or exit routing. LAN and exit are permissions only.
+Five sequential small GETs measure HTTP latency, then one padded response checks whether
+1152 extra bytes arrive. TCP may segment it; this cannot establish path MTU. Bridge checks
+service TCP status once. On older hubs, use `status` and `services` or upgrade the hub.
+
+Quality starts at 100 and subtracts HTTP failure percentage, one point per full 10 ms of
+mean latency and one per full 5 ms of jitter (mean absolute difference between successive
+replies). Minimum 0; all failed scores 0, one reply or unsupported is N/A. No ICMP packet
+loss is inferred. Path is the Nebula hub hostmap snapshot or responding WireGuard UDP hub.
+The last 12 samples per tunnel/device are stored in `diagnostics-*.json` (0600) beside
+Bridge preferences under `${XDG_CONFIG_HOME:-$HOME/.config}/transwarp/`. Delete to clear.
+RX/TX include all traffic on that tunnel device. Rates need consecutive samples on the
+same running interface within five minutes, without counter resets. `?` means unavailable.
 
 ### As a service
 

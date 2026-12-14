@@ -1,0 +1,130 @@
+package main
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vishvananda/netlink"
+)
+
+func TestDiagnostics(t *testing.T) {
+	oldLink := diagnosticLink
+	defer func() { diagnosticLink = oldLink }()
+	diagnosticLink = func(name string) (netlink.Link, error) {
+		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{MTU: 1300, Index: 2, Statistics: &netlink.LinkStatistics{RxBytes: 123, TxBytes: 456}}}, nil
+	}
+	old, dir, out := hc, runDir, os.Stdout
+	defer func() { hc, runDir, os.Stdout = old, dir, out }()
+	runDir = t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", runDir)
+	r := runState{PID: os.Getpid(), Name: "fixture", Kind: "nebula", Iface: nebIface, HubIP: "192.0.2.1", MeshIP: "192.0.2.2", Expires: "2000-01-01T00:00:00Z", Skipped: []string{"192.0.2.0/24"}, Hosts: []nebHost{{Addrs: []string{"192.0.2.1"}, Relays: []string{"secret"}}}}
+	writeState(r)
+	var calls []string
+	status := 200
+	hc = &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+		if req.Method != "GET" || req.Host != "192.0.2.1:7453" {
+			t.Fatal(req.URL)
+		}
+		if _, ok := req.Context().Deadline(); !ok {
+			t.Fatal("unbounded")
+		}
+		if bound, ok := req.Context().Value(diagnosticTunnel{}).(runState); !ok || bound.Iface != nebIface || bound.MeshIP != r.MeshIP {
+			t.Fatal("unbound diagnostics")
+		}
+		calls = append(calls, req.URL.RequestURI())
+		if status == 0 {
+			return nil, context.DeadlineExceeded
+		}
+		body := `{"dns":"unknown","wan":"unknown","lan":true,"exit":false}`
+		switch req.URL.RawQuery {
+		case "check=1":
+			body = `{"dns":"down","wan":"up","lan":true,"exit":false}`
+		case "pad=1":
+			body = strings.TrimSuffix(body, "}") + `,"padding":"` + strings.Repeat("x", 1152) + `"}`
+		}
+		if req.URL.Path == "/v1/mesh/bridge" {
+			body = `{"services":[{"name":"secret","state":"down"}]}`
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	cli := func() string {
+		f, err := os.CreateTemp(runDir, "output")
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stdout = f
+		if err := run(context.Background(), []string{"diagnostics"}); err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		b, _ := os.ReadFile(f.Name())
+		return string(b)
+	}
+	text := cli()
+	const base = "/v1/mesh/diagnostics"
+	if strings.Join(calls, " ") != base+"?check=1 "+strings.Repeat(base+" ", 5)+base+"?pad=1 /v1/mesh/bridge" {
+		t.Fatal(calls)
+	}
+	for _, want := range []string{"MTU 1300", "▁", "relay", "expired", "overlap", "DNS down", "WAN up", "exit not granted", "padded OK", "packet loss N/A", "1 down", "5/5"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %s: %s", want, text)
+		}
+	}
+	status = 404
+	if text = cli(); !strings.Contains(text, "older hub") || !strings.Contains(text, "quality N/A") {
+		t.Fatal(text)
+	}
+	status = 0
+	if text = cli(); !strings.Contains(text, "quality 0/100") || !strings.Contains(text, "failed 100%") || !strings.Contains(text, "packet loss N/A") {
+		t.Fatal(text)
+	}
+	status = 429
+	for range 12 {
+		text = cli()
+	}
+	if !strings.Contains(text, "Rate limited") || strings.Count(text, "  RTT ") != 12 {
+		t.Fatal(text)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	n := len(calls)
+	if run(ctx, []string{"diagnostics"}) != context.Canceled || len(calls) != n {
+		t.Fatal("did not cancel")
+	}
+	files, _ := filepath.Glob(runDir + "/transwarp/*.json")
+	if len(files) != 1 {
+		t.Fatal(files)
+	}
+	b, _ := os.ReadFile(files[0])
+	info, _ := os.Stat(files[0])
+	if info.Mode().Perm() != 0600 || strings.Contains(string(b), "secret") || strings.Contains(string(b), "192.0.") {
+		t.Fatal(string(b))
+	}
+}
+
+func TestDiagnosticMetrics(t *testing.T) {
+	s := summarize([]time.Duration{10 * time.Millisecond, 30 * time.Millisecond, 20 * time.Millisecond})
+	if s.Mean != 20 || s.Jitter != 15 || s.Quality != 55 || summarize(nil).Quality != 0 || summarize([]time.Duration{time.Second}).Quality != -1 {
+		t.Fatal(s)
+	}
+	prev := sample{At: 1000, Index: 1, PID: 1, RX: 10, TX: 20}
+	now := sample{At: 3000, Index: 1, PID: 1, RX: 110, TX: 60}
+	if rx, tx := now.rates(prev); rx != 50 || tx != 20 {
+		t.Fatal(rx, tx)
+	}
+	now.At = 302000
+	if rx, tx := now.rates(prev); rx != -1 || tx != -1 {
+		t.Fatal("stale")
+	}
+	now.At = 3000
+	now.TX = 0
+	if rx, tx := now.rates(prev); rx != -1 || tx != -1 {
+		t.Fatal("reset")
+	}
+}

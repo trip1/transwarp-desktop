@@ -16,7 +16,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -30,12 +33,27 @@ var hc = &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{Dial
 // dialMesh binds the tunnel address as source: the hub authenticates callers by it.
 func dialMesh(ctx context.Context, network, addr string) (net.Conn, error) {
 	d := &net.Dialer{Timeout: 10 * time.Second}
-	if r, err := readState(); err == nil {
+	if r, ok := ctx.Value(diagnosticTunnel{}).(runState); ok {
+		// Source binding alone would still allow a competing route off the tunnel.
+		d.LocalAddr = &net.TCPAddr{IP: net.ParseIP(r.MeshIP)}
+		d.Control = func(_, _ string, c syscall.RawConn) error {
+			var bindErr error
+			if err := c.Control(func(fd uintptr) { bindErr = unix.BindToDevice(int(fd), r.Iface) }); err != nil {
+				return err
+			}
+			return bindErr
+		}
+	} else if r, err := readState(); err == nil {
 		if ip := net.ParseIP(r.MeshIP); ip != nil {
 			d.LocalAddr = &net.TCPAddr{IP: ip}
 		}
 	}
 	return d.DialContext(ctx, network, addr)
+}
+
+type hubError struct {
+	status int
+	error
 }
 
 // hubCall does METHOD http://hub:7453PATH with an optional JSON body and returns the 2xx body.
@@ -60,15 +78,15 @@ func hubCall(ctx context.Context, hub, method, path string, body any) ([]byte, e
 		return nil, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if resp.StatusCode/100 != 2 {
 		msg := strings.TrimSpace(string(b))
 		if ra := resp.Header.Get("Retry-After"); ra != "" {
 			msg += " (retry after " + ra + "s)"
 		}
-		return nil, fmt.Errorf("%s: HTTP %d %.200s", path, resp.StatusCode, msg)
+		return nil, hubError{resp.StatusCode, fmt.Errorf("%s: HTTP %d %.200s", path, resp.StatusCode, msg)}
 	}
-	return b, nil
+	return b, err
 }
 
 type device struct {
