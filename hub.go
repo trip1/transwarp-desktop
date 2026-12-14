@@ -106,10 +106,10 @@ type service struct {
 
 type directory struct {
 	Self struct {
-		Name          string   `json:"name"`
-		MeshIP        string   `json:"mesh_ip"`
-		Admin         bool     `json:"admin"`
-		LAN           *bool    `json:"lan"`
+		Name   string `json:"name"`
+		MeshIP string `json:"mesh_ip"`
+		Admin  bool   `json:"admin"`
+		routingGrants
 		Shields       bool     `json:"shields"`
 		Profile       string   `json:"profile"`
 		ServiceGrants []string `json:"service_grants"`

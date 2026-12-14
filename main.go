@@ -20,6 +20,8 @@ const usage = `usage: transwarp COMMAND
   enroll 'transwarp://enroll?...' | -    enroll (- reads stdin) (WireGuard or Nebula), save to /etc/transwarp/<name>/
   up [NAME] [--exit NAME|none]            bring the tunnel up (foreground; Ctrl-C or 'down' stops it)
   daemon [NAME] [--exit NAME|none]        same as up, for the systemd unit
+  routing NAME home|away|full|hotel|privacy|gaming|battery|emergency|off
+          [--trust-current] [--auto] [--alternate VALUE] [--refresh] [--apply]
   down | status | profiles
   diagnostics                            Astrometrics · check active tunnel and show trends
   check [NAME] [--exit NAME|none]         offline routing, DNS and IPv6 configuration
@@ -79,9 +81,11 @@ func run(ctx context.Context, args []string) error {
 			name = pos[0]
 		}
 		if cmd == "check" {
-			return checkProfile(name, f["--exit"])
+			return checkProfile(ctx, name, f["--exit"])
 		}
 		return cmdUp(ctx, name, f["--exit"])
+	case "routing":
+		return cmdRouting(ctx, rest)
 	case "down":
 		return cmdDown()
 	case "status":

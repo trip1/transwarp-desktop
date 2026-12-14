@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/pbkdf2"
@@ -19,10 +20,26 @@ import (
 	"golang.org/x/term"
 )
 
-func checkProfile(name, exit string) error {
-	s, _, err := loadProfile(name)
+func checkProfile(ctx context.Context, name, exit string) error {
+	s, key, err := loadProfile(name)
 	if err != nil {
 		return err
+	}
+	c, err := readRouting(s, key, exit)
+	if err != nil {
+		return err
+	}
+	if c.Mode != "" {
+		n, err := currentNetwork(ctx, c.Trust != "")
+		if err != nil {
+			return err
+		}
+		a, err := planRoutes(s, c, n)
+		if err != nil {
+			return err
+		}
+		fmt.Println(a)
+		return a.checkDNS()
 	}
 	var routes, addresses []netip.Prefix
 	var dns netip.Addr

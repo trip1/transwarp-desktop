@@ -213,6 +213,9 @@ func loadProfile(name string) (saved, []byte, error) {
 	if err := json.Unmarshal(b, &s); err != nil {
 		return s, nil, err
 	}
+	if s.Name != name {
+		return saved{}, nil, errors.New("profile name mismatch")
+	}
 	key, err := os.ReadFile(filepath.Join(etcDir, name, "key"))
 	return s, key, err
 }

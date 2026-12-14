@@ -44,6 +44,50 @@ transwarp beam receive [DIR]                       # listens on the tunnel addre
 - Nebula renews its cert/profile over the tunnel shortly after start and every 6 h (`/v1/mesh/nebula/renew`),
   reloading only when the profile changed.
 
+### Smart Routing (opt-in per enrollment)
+
+```sh
+sudo transwarp routing laptop away                  # preview, no changes
+sudo transwarp routing laptop away --refresh --apply # from this laptop's active tunnel
+sudo transwarp routing laptop home --trust-current --auto --apply
+sudo transwarp check laptop                          # saved plan on this network, no connection
+sudo transwarp routing laptop off --apply           # restore original behavior on next up
+```
+
+`--apply` atomically replaces only `routing.json` beside the enrolled key. Each selection
+replaces all options. Restart `up` or `daemon` to use it; `status` shows the active plan.
+Do not combine a saved selection with `--exit`. Backups omit this machine-local choice.
+If re-enrolling under the same name, select again or switch off. Failed previews don't write.
+
+- **away** routes the overlay and enrolled LAN/service prefixes, not internet defaults.
+  **hotel** also requires working `resolvectl` for `.mesh`. Split modes refuse overlapping
+  visited prefixes (including narrower routes) rather than exposing remote names to local
+  lookalikes. Do not use sensitive names while disconnected.
+- **home** keeps only the overlay. Pin `--trust-current` on a trusted, secured network:
+  NetworkManager connection UUID plus IPv4 gateway address and MAC, not SSID or subnet.
+  Missing identity isn't trusted. These identifiers aren't cryptographic authentication.
+  Add `--auto` for Home ↔ Away only. Netlink route changes trigger a debounced recheck;
+  a changed mode reconnects, conflicts or rapid flapping stop the tunnel. Without `--auto`,
+  losing Home trust stops rather than switching. Full and Privacy never switch to split.
+- **gaming** keeps enrolled direct WireGuard host routes ahead of hub ranges and Nebula's
+  native direct paths. No new peers or guaranteed direct connectivity. **battery** slows
+  WireGuard ladder checks and Nebula hostmap snapshots, not keepalives or renewal.
+- **full** requires an enrolled hub exit. Both families use tunnel policy before specific
+  main-table routes; unsupported IPv6 traffic is sunk, not sent out locally. This is not
+  an always-on kill switch after disconnect. Use `down` to clear crash leftovers.
+- **privacy** adds `--refresh` (required), LAN access and operator-declared `filtered_dns`.
+  Requires static `/etc/resolv.conf` listing only that IP and `hosts: files dns` in
+  `/etc/nsswitch.conf`; managed/fallback DNS is refused. Other upstream port 53 traffic
+  is blocked. This controls system DNS, not applications with their own encrypted resolvers.
+- **emergency --alternate VALUE** pins one enrolled secondary numeric WireGuard UDP
+  `IP:port` (split, no ladder rotation) or a non-hub Nebula exit name/IP (full).
+
+Use `--refresh` when WireGuard enrollment has only a default route: first connect with
+an authorized hub exit, then preview and save from another terminal. Only routing grants
+are kept, for up to 24 hours; activation rechecks them through the matching tunnel.
+If stale, refresh again (use `off` then the original exit if necessary). No inferred LAN,
+DNS filter or automatic backup gateway. `check` and previews don't test live connectivity.
+
 ### Astrometrics
 
 With the tunnel up, run `transwarp diagnostics` again to compare samples. It binds to the
@@ -150,4 +194,4 @@ make dist   # dist/transwarp-<ver>-linux-{amd64,arm64}.tar.gz + SHA256SUMS (stat
 ```
 
 Go 1.27.4 (`mise exec go@1.27.4`). Not done yet: the `wss://` relay rung of the WireGuard endpoint ladder
-(UDP rungs only), direct WG peer paths, tray UI, macOS/Windows.
+(UDP rungs only), dynamic WG peer discovery, tray UI, macOS/Windows.

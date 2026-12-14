@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -58,6 +59,7 @@ type runState struct {
 	HubIP       string    `json:"hub_ip"`
 	HubID       string    `json:"hub_id,omitempty"`
 	Exit        string    `json:"exit"`
+	Routing     string    `json:"routing,omitempty"`
 	Skipped     []string  `json:"skipped_routes"`
 	Endpoint    string    `json:"endpoint,omitempty"`
 	Lighthouses []string  `json:"lighthouses,omitempty"`
@@ -147,11 +149,55 @@ func cmdUp(ctx context.Context, name, exit string) error {
 	if err != nil {
 		return err
 	}
-	local := localAddrs()
-	if s.Kind == "nebula" {
-		return upNebula(ctx, s, key, exit, local)
+	c, err := readRouting(s, key, exit)
+	if err != nil {
+		return err
 	}
-	return upWG(ctx, s, key, exit, local)
+	var events chan netlink.RouteUpdate
+	if c.Mode != "" && c.Mode != "full" && c.Mode != "privacy" {
+		watch, stop := context.WithCancel(ctx)
+		defer stop()
+		events = make(chan netlink.RouteUpdate, 64)
+		if err := netlink.RouteSubscribe(events, watch.Done()); err != nil {
+			return fmt.Errorf("network monitoring: %w", err)
+		}
+	}
+	var last time.Time
+	for {
+		a := activeRouting{config: c, events: events}
+		var local []netip.Addr
+		if c.Mode == "" {
+			local = localAddrs()
+		} else {
+			a.routePlan, err = a.evaluate(ctx, s)
+			if err != nil {
+				return err
+			}
+			fmt.Println(a.routePlan)
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		if s.Kind == "nebula" {
+			err = upNebula(ctx, s, key, exit, local, a)
+		} else {
+			err = upWG(ctx, s, key, exit, local, a)
+		}
+		if !errors.Is(err, errTransition) || ctx.Err() != nil {
+			return err
+		}
+		if time.Since(last) < 10*time.Second {
+			return errors.New("network flapping; reconnect when stable")
+		}
+		last = time.Now()
+		s, key, err = loadProfile(s.Name)
+		if err != nil {
+			return err
+		}
+		if enrollment(s, key) != c.Enrollment {
+			return errors.New("enrollment changed; reconnect manually")
+		}
+	}
 }
 
 // --- WireGuard ---
@@ -269,7 +315,7 @@ func (c wgConf) routes(exit string) ([]netip.Prefix, bool, error) {
 	return routes, useExit, nil
 }
 
-func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.Addr) error {
+func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.Addr, a activeRouting) error {
 	c, err := parseWG(s.Config)
 	if err != nil {
 		return err
@@ -282,6 +328,12 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 	routes, useExit, err := c.routes(exit)
 	if err != nil {
 		return err
+	}
+	if a.Mode != "" {
+		c, routes, useExit = a.WG, a.Routes, a.Exit != ""
+		if useExit {
+			routes = nil
+		}
 	}
 	routes, skipped := splitLAN(routes, local)
 	if _, err := netlink.LinkByName(wgIface); err == nil {
@@ -303,8 +355,12 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 	if err != nil {
 		return err
 	}
+	addrFlags := 0
+	if a.Mode != "" {
+		addrFlags = unix.IFA_F_NOPREFIXROUTE
+	}
 	for _, a := range c.Address {
-		if err := netlink.AddrAdd(link, &netlink.Addr{IPNet: ipnet(a)}); err != nil {
+		if err := netlink.AddrAdd(link, &netlink.Addr{IPNet: ipnet(a), Flags: addrFlags}); err != nil {
 			return fmt.Errorf("address %s: %w", a, err)
 		}
 	}
@@ -338,6 +394,9 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 	for _, r := range routes {
 		// never steal a route another interface owns (another VPN, a second tunnel): only our own traffic uses it
 		if err := netlink.RouteAdd(&netlink.Route{LinkIndex: link.Attrs().Index, Dst: ipnet(r), Scope: netlink.SCOPE_LINK}); errors.Is(err, unix.EEXIST) {
+			if a.Mode != "" {
+				return fmt.Errorf("conflicting route %s; stop other VPNs first", r)
+			}
 			fmt.Printf("route %s: already routed by %s; only transwarp's own traffic uses %s for it\n", r, routedBy(r), wgIface)
 			owned = append(owned, r)
 		} else if err != nil {
@@ -350,7 +409,9 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 	rs := runState{PID: os.Getpid(), Name: s.Name, Kind: s.Kind, Iface: wgIface, MeshIP: c.Address[0].Addr().String(), Exit: "none"}
 	logSkipped(skipped, &rs)
 	if useExit {
-		if err := exitRouting(link); err != nil {
+		undo, err := a.installExit(link)
+		defer undo()
+		if err != nil {
 			return fmt.Errorf("exit routing: %w", err)
 		}
 		rs.Exit = c.Peers[h].Name
@@ -358,7 +419,9 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 	if len(c.DNS) > 0 {
 		rs.HubIP = c.DNS[0].String()
 		rs.HubID = bridgeID(c.Peers[h].PublicKey)
-		setDNS(wgIface, c.DNS[0])
+		if err := a.applyDNS(ctx, &rs, c.DNS[0]); err != nil {
+			return err
+		}
 	}
 	if s.ExpiresAt != nil {
 		rs.Expires = *s.ExpiresAt
@@ -370,6 +433,9 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 		if !strings.Contains(e, "://") {
 			ladder = append(ladder, e)
 		}
+	}
+	if a.Mode == "emergency" {
+		ladder = []string{c.Peers[h].Endpoint}
 	}
 	if len(ladder) == 0 && c.Peers[h].Endpoint != "" {
 		ladder = []string{c.Peers[h].Endpoint}
@@ -389,12 +455,21 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 	}
 	writeState(rs)
 	fmt.Printf("%s up as %s (%s), exit %s. Ctrl-C or 'transwarp down' to stop.\n", wgIface, s.Name, rs.MeshIP, rs.Exit)
-	t := time.NewTicker(time.Second)
+	interval := time.Second
+	if a.Mode == "battery" {
+		interval = 5 * time.Second
+	}
+	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case _, ok := <-a.events:
+			if err := a.changed(ctx, s, ok); err != nil {
+				return err
+			}
+			continue
 		case <-t.C:
 		}
 		if len(ladder) < 2 {
@@ -493,17 +568,18 @@ func exitRules(fam int) []*netlink.Rule {
 }
 
 // setDNS points systemd-resolved at the hub for ~mesh on the link; deleting the link reverts it.
-func setDNS(iface string, hub netip.Addr) {
+func setDNS(iface string, hub netip.Addr) error {
 	if _, err := exec.LookPath("resolvectl"); err != nil {
 		fmt.Printf("warning: no systemd-resolved (resolvectl): *.mesh names won't resolve; use %s as DNS for them\n", hub)
-		return
+		return err
 	}
 	for _, a := range [][]string{{"dns", iface, hub.String()}, {"domain", iface, "~mesh"}} {
 		if b, err := exec.Command("resolvectl", a...).CombinedOutput(); err != nil {
 			fmt.Printf("warning: resolvectl %s: %v %s\n", strings.Join(a, " "), err, strings.TrimSpace(string(b)))
-			return
+			return err
 		}
 	}
+	return nil
 }
 
 // teardown removes whatever up created; safe on a half-built or missing tunnel.
@@ -543,6 +619,18 @@ func cmdDown() error {
 		}
 		if alive(r.PID) {
 			return fmt.Errorf("pid %d did not stop", r.PID)
+		}
+	}
+	// A crashed strict exit leaves its unreachable guard in place until explicit down.
+	for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		rules, err := netlink.RuleList(family)
+		if err != nil {
+			continue
+		}
+		for _, r := range rules {
+			if r.Protocol == strictProtocol && r.Priority >= 1 && r.Priority <= 4 && (r.Table == strictTable || r.Mark == fwmark || r.Dport != nil && r.Dport.Start == 53) {
+				netlink.RuleDel(&r)
+			}
 		}
 	}
 	teardown() // stale leftovers (crash, kill -9)
@@ -683,7 +771,7 @@ func nebPublicKey(keyPEM []byte) (string, error) {
 	return base64.StdEncoding.EncodeToString(k.PublicKey().Bytes()), nil
 }
 
-func upNebula(ctx context.Context, s saved, key []byte, exit string, local []netip.Addr) error {
+func upNebula(ctx context.Context, s saved, key []byte, exit string, local []netip.Addr, a activeRouting) error {
 	var p nebProfile
 	if err := json.Unmarshal(s.Nebula, &p); err != nil {
 		return err
@@ -691,6 +779,9 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 	exitIP, err := p.exitIP(exit)
 	if err != nil {
 		return err
+	}
+	if a.Mode != "" {
+		p, exitIP = a.Neb, a.Exit
 	}
 	var all []netip.Prefix
 	for _, r := range p.Routes {
@@ -706,6 +797,9 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 	var owned []netip.Prefix
 	for _, r := range all {
 		if dev := routedBy(r); dev != "" && r.Bits() > 0 && !skip[r.String()] {
+			if a.Mode != "" {
+				return fmt.Errorf("conflicting route %s; stop other VPNs first", r)
+			}
 			fmt.Printf("route %s: already routed by %s; only transwarp's own traffic uses %s for it\n", r, dev, nebIface)
 			skip[r.String()] = true
 			owned = append(owned, r)
@@ -713,6 +807,9 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 	}
 	if n, err := netip.ParsePrefix(p.IP); err == nil {
 		if dev := routedBy(n.Masked()); dev != "" {
+			if a.Mode != "" {
+				return errors.New("conflicting Nebula overlay; stop other VPNs first")
+			}
 			fmt.Printf("warning: %s is already routed by %s (another Nebula?); %s takes it over while up\n", n.Masked(), dev, nebIface)
 			// Nebula always installs its network route; give the other link its route back afterwards
 			if old, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Dst: ipnet(n.Masked()), Table: unix.RT_TABLE_MAIN}, netlink.RT_FILTER_DST|netlink.RT_FILTER_TABLE); err == nil && len(old) > 0 {
@@ -762,15 +859,19 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 	if exitIP != "" {
 		link, err := netlink.LinkByName(nebIface)
 		if err == nil {
-			err = exitRouting(link)
+			var undo func()
+			undo, err = a.installExit(link)
+			defer undo()
 		}
 		if err != nil {
 			return fmt.Errorf("exit routing: %w", err)
 		}
 		rs.Exit = exitIP
 	}
-	if a, err := netip.ParseAddr(p.DNS); err == nil {
-		setDNS(nebIface, a)
+	if dns, err := netip.ParseAddr(p.DNS); err == nil {
+		if err := a.applyDNS(ctx, &rs, dns); err != nil {
+			return err
+		}
 	}
 	writeState(rs)
 	fmt.Printf("%s up as %s (%s), exit %s. Ctrl-C or 'transwarp down' to stop.\n", nebIface, s.Name, ip, rs.Exit)
@@ -780,16 +881,26 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 		return err
 	}
 	nextRenew := time.Now().Add(15 * time.Second) // like the app: once shortly after start, then every 6 h
+	var nextHosts time.Time
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case _, ok := <-a.events:
+			if err := a.changed(ctx, s, ok); err != nil {
+				return err
+			}
+			continue
 		case <-ctl.Context().Done():
 			return errors.New("nebula stopped")
 		case <-t.C:
 		}
+		if a.Mode == "battery" && time.Now().Before(nextHosts) && time.Now().Before(nextRenew) {
+			continue
+		}
+		nextHosts = time.Now().Add(30 * time.Second)
 		rs.Hosts = rs.Hosts[:0]
 		seen := map[uint32]bool{}
 		for _, h := range ctl.ListHostmapHosts(false) {
@@ -819,6 +930,16 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 			case string(ns.Nebula) != string(s.Nebula):
 				var np nebProfile
 				json.Unmarshal(ns.Nebula, &np)
+				if a.Mode != "" {
+					fresh, e := a.evaluate(ctx, ns)
+					if e != nil {
+						return e
+					}
+					if fresh.Exit != a.Exit || fresh.Hub != a.Hub || fresh.Mode != a.Mode || fresh.Neb.IP != p.IP || fresh.Neb.IP6 != p.IP6 || fresh.Neb.CAPEM != p.CAPEM || !slices.Equal(fresh.Neb.Routes, p.Routes) {
+						return errors.New("renewal changed routing; verify grants and reconnect")
+					}
+					np = fresh.Neb
+				}
 				nconf, err := nebulaConfig(np, string(key), exitIP, skip)
 				if err == nil {
 					if r := c.ReloadConfigString(nconf); r.Err != nil {
@@ -881,6 +1002,9 @@ func cmdStatus(ctx context.Context) error {
 		return nil
 	}
 	fmt.Printf("%s up: %s %s (%s), hub %s, exit %s, pid %d\n", r.Iface, r.Kind, r.Name, r.MeshIP, r.HubIP, r.Exit, r.PID)
+	if r.Routing != "" {
+		fmt.Println(safe(r.Routing))
+	}
 	if r.Expires != "" {
 		fmt.Println("expires:", r.Expires)
 	}
