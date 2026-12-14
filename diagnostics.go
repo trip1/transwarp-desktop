@@ -42,8 +42,21 @@ func grant(b *bool) string {
 	return "not granted"
 }
 
+type recoveryTimes struct {
+	ReconnectMS       *int64 `json:"reconnect_ms,omitempty"`
+	PrimaryRecoveryMS *int64 `json:"primary_recovery_ms,omitempty"`
+}
+
+func (r *runState) reconnected(start time.Time) {
+	if !start.IsZero() {
+		ms := time.Since(start).Milliseconds()
+		r.ReconnectMS = &ms
+	}
+}
+
 // Only numeric measurements and a path code go to disk. Negative means unavailable.
 type sample struct {
+	recoveryTimes
 	At               int64
 	PID, Index, Path int
 	RX, TX           uint64
@@ -186,30 +199,79 @@ func cmdDiagnostics(ctx context.Context) error {
 			s.Index, s.RX, s.TX = a.Index, a.Statistics.RxBytes, a.Statistics.TxBytes
 		}
 	}
+	s.recoveryTimes = current.recoveryTimes
 	s.At, s.PID = time.Now().UnixMilli(), r.PID
-	if current.Kind == "wireguard" && current.Endpoint != "" && len(times) > 0 {
-		s.Path = 1
+	if s.Replies > 0 {
+		s.Path = current.hubPath()
 	}
-	for _, host := range current.Hosts {
-		if slices.Contains(host.Addrs, r.HubIP) {
-			if len(host.Relays) > 0 {
-				s.Path = 2
-			} else if _, err := netip.ParseAddrPort(host.Remote); err == nil {
-				s.Path = 1
-			}
-			break
-		}
-	}
-	replies, quality := "N/A", "N/A"
+	replies, quality, loss := "N/A", "N/A", "N/A"
 	if s.Replies >= 0 {
 		replies = fmt.Sprintf("%d/5", s.Replies)
+		loss = fmt.Sprintf("%d%%", (5-s.Replies)*20)
 	}
 	if s.Quality >= 0 {
 		quality = fmt.Sprintf("%d/100", s.Quality)
 	}
 	fmt.Printf("Configured MTU %s · small HTTP replies %s · padded %s (not PMTU proof)\n", mtu, replies, pad)
+	transport := "Nebula/UDP"
+	if r.Kind == "wireguard" {
+		transport = "WireGuard/UDP"
+	}
+	path, _ := pathName(s.Path)
+	fmt.Printf("%s · hub path %s · HTTP probe loss %s · RTT %s · jitter %s\n", transport, path, loss, ms(s.Mean), ms(s.Jitter))
 	fmt.Printf("HTTP quality %s (request failures, mean RTT and jitter) · ICMP packet loss N/A\n", quality)
 	return diagnosticHistory(r, s)
+}
+
+// Nebula may reach the directory through an unsafe route rather than an overlay IP.
+func (p nebProfile) hubVia(ip string) string {
+	hub, _ := netip.ParseAddr(ip)
+	via, bits := "", 0
+	for _, route := range p.Routes {
+		if prefix, err := netip.ParsePrefix(route.CIDR); err == nil && prefix.Bits() > bits && prefix.Contains(hub) {
+			via, bits = route.Via, prefix.Bits()
+		}
+	}
+	return via
+}
+
+func (r runState) hubPath() int {
+	if r.Kind == "wireguard" {
+		if r.Endpoint != "" {
+			return 1
+		}
+		return 0
+	}
+	peer := r.HubIP
+	if r.HubVia != "" {
+		peer = r.HubVia
+	}
+	path := 0
+	for _, host := range r.Hosts {
+		if !slices.Contains(host.Addrs, peer) {
+			continue
+		}
+		remote, err := netip.ParseAddrPort(host.Remote)
+		direct := err == nil && remote.Port() != 0 && remote.Addr().IsGlobalUnicast()
+		if path != 0 || direct == (len(host.Relays) > 0) {
+			return 0 // ambiguous hostmap or no usable path
+		}
+		path = 2
+		if direct {
+			path = 1
+		}
+	}
+	return path
+}
+
+func pathName(path int) (string, string) {
+	switch path {
+	case 1:
+		return "direct", "D"
+	case 2:
+		return "relay", "R"
+	}
+	return "unknown", "?"
 }
 
 func diagnosticHistory(r runState, s sample) error {
@@ -234,13 +296,7 @@ func diagnosticHistory(r runState, s sample) error {
 	var trends [5][]float64
 	var paths string
 	for _, x := range samples {
-		path, code := "unknown", "?"
-		switch x.Path {
-		case 1:
-			path, code = "direct", "D"
-		case 2:
-			path, code = "relay", "R"
-		}
+		path, code := pathName(x.Path)
 		paths += code
 		rx, tx := x.rates(prev)
 		traffic := "RX/TX ?"
@@ -256,7 +312,7 @@ func diagnosticHistory(r runState, s sample) error {
 		for i, v := range []float64{x.Mean, x.Jitter, failure, rx, tx} {
 			trends[i] = append(trends[i], v)
 		}
-		fmt.Printf("%s  RTT %s  jitter %s  failed %s  %s  %s\n", time.UnixMilli(x.At).Format("Jan 02 15:04:05"), ms(x.Mean), ms(x.Jitter), failures, path, traffic)
+		fmt.Printf("%s  RTT %s  jitter %s  failed %s  %s  %s  reconnect %s  primary recovery %s\n", time.UnixMilli(x.At).Format("Jan 02 15:04:05"), ms(x.Mean), ms(x.Jitter), failures, path, traffic, metric(x.ReconnectMS, "ms"), metric(x.PrimaryRecoveryMS, "ms"))
 		prev = x
 	}
 	for i, label := range []string{"RTT ms", "Jitter ms", "HTTP failures %", "RX B/s", "TX B/s"} {

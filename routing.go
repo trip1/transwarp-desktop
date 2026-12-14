@@ -674,6 +674,7 @@ func strictExit(link netlink.Link, dns netip.Addr) (func(), error) {
 }
 
 type activeRouting struct {
+	reconnectStart time.Time
 	routePlan
 	config routing
 	events <-chan netlink.RouteUpdate

@@ -85,12 +85,12 @@ func (a routePlan) peer(ip string) (wgtypes.Key, bool) {
 
 type gateway struct {
 	routePlan
-	apply              func(string) error
-	certified          func(string) bool
-	standby, policy    string
-	last, confirmed    time.Time
-	failures, recovery int
-	active             bool
+	apply                   func(string) error
+	certified               func(string) bool
+	standby, policy         string
+	last, confirmed, missed time.Time
+	failures, recovery      int
+	active                  bool
 }
 
 // Adding an exact AllowedIP transfers ownership without replacing other prefixes,
@@ -209,6 +209,16 @@ func (g *gateway) disarm() {
 
 func (g *gateway) poll(ctx context.Context, rs *runState, now time.Time) error {
 	valid := ctx.Err() == nil && g.check(ctx, *rs, now) && ctx.Err() == nil
+	if valid {
+		if g.failures == 1 {
+			g.missed = now
+		} else if g.recovery == 1 && !g.missed.IsZero() {
+			ms := now.Sub(g.missed).Milliseconds()
+			rs.PrimaryRecoveryMS = &ms
+			g.missed = time.Time{}
+			writeState(*rs)
+		}
+	}
 	return g.update(rs, valid)
 }
 

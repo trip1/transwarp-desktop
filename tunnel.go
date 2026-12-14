@@ -51,6 +51,7 @@ func hub() (string, error) {
 
 // runState is /run/transwarp/state.json (0644, no secrets): what status/services/beam/admin read from a running up.
 type runState struct {
+	recoveryTimes
 	EnrollmentID string `json:"enrollment_id,omitempty"`
 
 	Sites       []string  `json:"sites,omitempty"`
@@ -60,6 +61,7 @@ type runState struct {
 	Iface       string    `json:"iface"`
 	MeshIP      string    `json:"mesh_ip"`
 	HubIP       string    `json:"hub_ip"`
+	HubVia      string    `json:"hub_via,omitempty"`
 	HubID       string    `json:"hub_id,omitempty"`
 	Exit        string    `json:"exit"`
 	Routing     string    `json:"routing,omitempty"`
@@ -168,7 +170,7 @@ func cmdUp(ctx context.Context, name, exit string) error {
 	}
 	var last time.Time
 	for {
-		a := activeRouting{config: c, events: events}
+		a := activeRouting{config: c, events: events, reconnectStart: last}
 		var local []netip.Addr
 		if c.Mode == "" {
 			local = localAddrs()
@@ -531,6 +533,7 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 		rs.Endpoint = ladder[i]
 		writeState(rs)
 	}
+	rs.reconnected(a.reconnectStart)
 	if len(ladder) > 0 {
 		setEndpoint(0)
 	}
@@ -1005,6 +1008,7 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 		}
 		return nil
 	}
+	rs.reconnected(a.reconnectStart)
 	writeState(rs)
 	fmt.Printf("%s up as %s (%s), exit %s. Ctrl-C or 'transwarp down' to stop.\n", nebIface, s.Name, ip, rs.Exit)
 
@@ -1034,6 +1038,7 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 			continue
 		}
 		nextHosts = time.Now().Add(30 * time.Second)
+		rs.HubVia = p.hubVia(rs.HubIP)
 		rs.Hosts = rs.Hosts[:0]
 		seen := map[uint32]bool{}
 		for _, h := range ctl.ListHostmapHosts(false) {

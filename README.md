@@ -273,7 +273,20 @@ service TCP status once. On older hubs, use `status` and `services` or upgrade t
 Quality starts at 100 and subtracts HTTP failure percentage, one point per full 10 ms of
 mean latency and one per full 5 ms of jitter (mean absolute difference between successive
 replies). Minimum 0; all failed scores 0, one reply or unsupported is N/A. No ICMP packet
-loss is inferred. Path is the Nebula hub hostmap snapshot or responding WireGuard UDP hub.
+loss is inferred. HTTP probe loss counts missing or invalid small replies, not lost packets.
+The transport is WireGuard/UDP or Nebula/UDP. Hub path requires a small reply: WireGuard
+uses a direct UDP endpoint; Nebula uses the latest hostmap for the hub or its routed
+next hop. Missing or ambiguous evidence (including both remote and relay) is unknown.
+This describes the hub, not traffic to other peers or the internet exit.
+
+Each row includes the latest timings observed by `up`, not a new event per sample:
+- **Reconnect** measures local tunnel setup after an automatic network-mode restart,
+  from the restart decision after teardown to local setup, not a successful handshake.
+- **Primary recovery** measures from the first missed or not-ready primary check to
+  the first ready check during continuous validated LAN failover monitoring. Resolution
+  is the existing 10-second poll interval; this is not failback time or exact downtime.
+
+Initial starts, unobserved events and older samples show `?`. No extra probes are sent.
 The last 12 samples per tunnel/device are stored in `diagnostics-*.json` (0600) beside
 Bridge preferences under `${XDG_CONFIG_HOME:-$HOME/.config}/transwarp/`. Delete to clear.
 RX/TX include all traffic on that tunnel device. Rates need consecutive samples on the

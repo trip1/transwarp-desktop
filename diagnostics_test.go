@@ -24,6 +24,12 @@ func TestDiagnostics(t *testing.T) {
 	runDir = t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", runDir)
 	r := runState{PID: os.Getpid(), Name: "fixture", Kind: "nebula", Iface: nebIface, HubIP: "192.0.2.1", MeshIP: "192.0.2.2", Expires: "2000-01-01T00:00:00Z", Skipped: []string{"192.0.2.0/24"}, Hosts: []nebHost{{Addrs: []string{"192.0.2.1"}, Relays: []string{"secret"}}}}
+	r.reconnected(time.Now().Add(-time.Second))
+	if r.ReconnectMS == nil || *r.ReconnectMS < 1000 {
+		t.Fatal("missing reconnect time")
+	}
+	primary := int64(10000)
+	r.PrimaryRecoveryMS = &primary
 	writeState(r)
 	var calls []string
 	status := 200
@@ -71,17 +77,28 @@ func TestDiagnostics(t *testing.T) {
 	if strings.Join(calls, " ") != base+"?check=1 "+strings.Repeat(base+" ", 5)+base+"?pad=1 /v1/mesh/bridge" {
 		t.Fatal(calls)
 	}
-	for _, want := range []string{"MTU 1300", "▁", "relay", "expired", "overlap", "DNS down", "WAN up", "exit not granted", "padded OK", "packet loss N/A", "1 down", "5/5"} {
+	for _, want := range []string{"MTU 1300", "▁", "relay", "expired", "overlap", "DNS down", "WAN up", "exit not granted", "padded OK", "packet loss N/A", "1 down", "5/5", "Nebula/UDP", "HTTP probe loss 0%", "jitter ", "path relay", "reconnect " + metric(r.ReconnectMS, "ms"), "primary recovery 10000ms"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %s: %s", want, text)
 		}
 	}
+	r.recoveryTimes = recoveryTimes{}
+	r.Hosts[0].Remote = "192.0.2.3:4242"
+	writeState(r)
+	if text = cli(); !strings.Contains(text, "hub path unknown") || strings.Count(text, "primary recovery 10000ms") != 1 {
+		t.Fatal(text)
+	}
+	r.Hosts[0].Relays = nil
+	writeState(r)
+	if text = cli(); !strings.Contains(text, "hub path direct") {
+		t.Fatal(text)
+	}
 	status = 404
-	if text = cli(); !strings.Contains(text, "older hub") || !strings.Contains(text, "quality N/A") {
+	if text = cli(); !strings.Contains(text, "older hub") || !strings.Contains(text, "quality N/A") || !strings.Contains(text, "HTTP probe loss N/A") {
 		t.Fatal(text)
 	}
 	status = 0
-	if text = cli(); !strings.Contains(text, "quality 0/100") || !strings.Contains(text, "failed 100%") || !strings.Contains(text, "packet loss N/A") {
+	if text = cli(); !strings.Contains(text, "quality 0/100") || !strings.Contains(text, "failed 100%") || !strings.Contains(text, "hub path unknown") || !strings.Contains(text, "packet loss N/A") {
 		t.Fatal(text)
 	}
 	status = 429
@@ -105,6 +122,15 @@ func TestDiagnostics(t *testing.T) {
 	info, _ := os.Stat(files[0])
 	if info.Mode().Perm() != 0600 || strings.Contains(string(b), "secret") || strings.Contains(string(b), "192.0.") {
 		t.Fatal(string(b))
+	}
+}
+
+func TestRoutedHubPath(t *testing.T) {
+	p := nebProfile{DNS: "10.8.0.1", Routes: []nebRoute{{"10.8.0.0/16", "10.9.0.1"}, {"0.0.0.0/0", "10.9.0.3"}}}
+	r := runState{Kind: "nebula", HubIP: p.DNS, Hosts: []nebHost{{Addrs: []string{"10.9.0.1"}, Remote: "192.0.2.1:4242"}}}
+	r.HubVia = p.hubVia(r.HubIP)
+	if r.hubPath() != 1 {
+		t.Fatal("missing routed hub peer")
 	}
 }
 

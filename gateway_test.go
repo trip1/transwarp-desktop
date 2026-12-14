@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -157,6 +158,9 @@ AllowedIPs=10.8.0.2/32`}
 	fail := func() { tick("lost", "", primary); tick("down", "", primary); tick("lost", "", backup) }
 	tick("lost", "", primary)
 	tick("", "", primary)
+	if b, err := os.ReadFile(statePath()); err != nil || !strings.Contains(string(b), `"primary_recovery_ms": 10000`) {
+		t.Fatalf("missing observed primary recovery: %s %v", b, err)
+	}
 	fail()
 	tick("", "", backup)
 	tick("lost", "", backup)
