@@ -53,6 +53,7 @@ func hub() (string, error) {
 type runState struct {
 	recoveryTimes
 	EnrollmentID string `json:"enrollment_id,omitempty"`
+	ProfileID    string `json:"profile_id,omitempty"`
 
 	Sites       []string  `json:"sites,omitempty"`
 	PID         int       `json:"pid"`
@@ -149,12 +150,54 @@ func splitLAN(routes []netip.Prefix, local []netip.Addr) (keep, skip []netip.Pre
 	return keep, skip
 }
 
-func cmdUp(ctx context.Context, name, exit string) error {
+func cmdUp(ctx context.Context, name, exit string, pair []string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("up needs root (sudo transwarp up)")
 	}
+	return startTunnel(ctx, name, exit, pair)
+}
+
+// Cover setup and teardown too: state.json exists only once the tunnel is usable.
+func tunnelLock() (*os.File, error) {
+	if err := os.MkdirAll(runDir, 0755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(runDir, "tunnel.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("tunnel busy: %w", err)
+	}
+	return f, nil
+}
+
+var launchTunnel = func(ctx context.Context, s saved, key []byte, exit string, local []netip.Addr, a activeRouting) error {
+	if s.Kind == "nebula" {
+		return upNebula(ctx, s, key, exit, local, a)
+	}
+	return upWG(ctx, s, key, exit, local, a)
+}
+
+func startTunnel(ctx context.Context, name, exit string, pair []string) error {
+	lock, err := tunnelLock()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	if r, err := readState(); err == nil && alive(r.PID) {
 		return fmt.Errorf("%s is already up (pid %d): transwarp down first", r.Name, r.PID)
+	} else if pair != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.New("tunnel state remains; check transwarp status")
+	}
+	var choice *selection
+	if pair != nil {
+		choice, err = selectAdaptive(ctx, pair)
+		if err != nil {
+			return fmt.Errorf("adaptive: %w; manual: transwarp up NAME", err)
+		}
+		name = choice.name
 	}
 	s, key, err := loadProfile(name)
 	if err != nil {
@@ -180,7 +223,10 @@ func cmdUp(ctx context.Context, name, exit string) error {
 	}
 	var last time.Time
 	for {
-		a := activeRouting{config: c, events: events, reconnectStart: last}
+		a := activeRouting{config: c, events: events, reconnectStart: last, choice: choice}
+		if choice != nil && profileID(s, c) != choice.Profile {
+			return errors.New("adaptive profile changed; retry")
+		}
 		var local []netip.Addr
 		if c.Mode == "" {
 			local = localAddrs()
@@ -197,11 +243,7 @@ func cmdUp(ctx context.Context, name, exit string) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		if s.Kind == "nebula" {
-			err = upNebula(ctx, s, key, exit, local, a)
-		} else {
-			err = upWG(ctx, s, key, exit, local, a)
-		}
+		err = launchTunnel(ctx, s, key, exit, local, a)
 		if !errors.Is(err, errTransition) || ctx.Err() != nil {
 			return err
 		}
@@ -460,7 +502,7 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 	if err := sourceRoutes(link, c.Address[0].Addr(), owned); err != nil {
 		return fmt.Errorf("source routes: %w", err)
 	}
-	rs := runState{EnrollmentID: bridgeID(pk.PublicKey().String()), PID: os.Getpid(), Name: s.Name, Kind: s.Kind, Iface: wgIface, MeshIP: c.Address[0].Addr().String(), Exit: "none"}
+	rs := runState{ProfileID: profileID(s, a.config), EnrollmentID: bridgeID(pk.PublicKey().String()), PID: os.Getpid(), Name: s.Name, Kind: s.Kind, Iface: wgIface, MeshIP: c.Address[0].Addr().String(), Exit: "none"}
 	logSkipped(skipped, &rs)
 	if useExit {
 		undo, err := a.installExit(link)
@@ -546,6 +588,7 @@ func upWG(ctx context.Context, s saved, key []byte, exit string, local []netip.A
 		rs.Endpoint = ladder[i]
 		writeState(rs)
 	}
+	a.started()
 	rs.reconnected(a.reconnectStart)
 	if len(ladder) > 0 {
 		setEndpoint(0)
@@ -741,6 +784,11 @@ func cmdDown() error {
 			return nil
 		}
 	}
+	lock, err := tunnelLock()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	// A crashed strict exit leaves its unreachable guard in place until explicit down.
 	for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
 		rules, err := netlink.RuleList(family)
@@ -968,7 +1016,7 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 	if err != nil {
 		return err
 	}
-	rs := runState{EnrollmentID: bridgeID(pub), PID: os.Getpid(), Name: s.Name, Kind: s.Kind, Iface: nebIface, MeshIP: ip, HubIP: p.DNS, HubID: bridgeID(p.CAPEM), Exit: "none"}
+	rs := runState{ProfileID: profileID(s, a.config), EnrollmentID: bridgeID(pub), PID: os.Getpid(), Name: s.Name, Kind: s.Kind, Iface: nebIface, MeshIP: ip, HubIP: p.DNS, HubID: bridgeID(p.CAPEM), Exit: "none"}
 	for _, lh := range p.Lighthouses {
 		rs.Lighthouses = append(rs.Lighthouses, lh.IP)
 	}
@@ -1022,6 +1070,7 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 		}
 		return nil
 	}
+	a.started()
 	rs.reconnected(a.reconnectStart)
 	writeState(rs)
 	fmt.Printf("%s up as %s (%s), exit %s. Ctrl-C or 'transwarp down' to stop.\n", nebIface, s.Name, ip, rs.Exit)
@@ -1130,6 +1179,7 @@ func upNebula(ctx context.Context, s saved, key []byte, exit string, local []net
 					fmt.Println("nebula renew: apply:", err)
 				} else {
 					s, p = ns, np
+					rs.ProfileID = profileID(s, a.config)
 					fmt.Printf("%s nebula profile renewed (expires %v)\n", time.Now().Format(time.TimeOnly), deref(ns.ExpiresAt))
 				}
 			}

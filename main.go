@@ -25,7 +25,8 @@ const usage = `usage: transwarp COMMAND
           [--sites NAME[,NAME...]] [--travel IFACE --from CIDRS --to CIDRS[,internet]]
   sites [--rates]
   down | status | profiles
-  diagnostics                            Astrometrics · check active tunnel and show trends
+  diagnostics [--adaptive [--download]]  Astrometrics · check active tunnel and show trends
+  adaptive FIRST SECOND balanced|interactive|gaming|bulk --same-cluster  start one Away tunnel (hub only)
   check [NAME] [--exit NAME|none]         offline routing, DNS and IPv6 configuration
   backup NAME FILE | restore FILE         encrypted local profile, no overwrite
   services [refresh]                      Bridge · hub TCP reachability, not application health
@@ -88,7 +89,13 @@ func run(ctx context.Context, args []string) error {
 		if cmd == "check" {
 			return checkProfile(ctx, name, f["--exit"])
 		}
-		return cmdUp(ctx, name, f["--exit"])
+		return cmdUp(ctx, name, f["--exit"], nil)
+	case "adaptive":
+		if len(rest) != 4 || !validName(rest[0]) || !validName(rest[1]) || rest[0] == rest[1] || rest[3] != "--same-cluster" ||
+			(rest[2] != "balanced" && rest[2] != "interactive" && rest[2] != "gaming" && rest[2] != "bulk") {
+			return errors.New(usage)
+		}
+		return cmdUp(ctx, "", "", rest)
 	case "sites":
 		return cmdSites(ctx, rest)
 	case "routing":
@@ -98,10 +105,10 @@ func run(ctx context.Context, args []string) error {
 	case "status":
 		return cmdStatus(ctx)
 	case "diagnostics":
-		if len(rest) != 0 {
-			return errors.New("usage: transwarp diagnostics")
+		if len(rest) > 2 || len(rest) > 0 && rest[0] != "--adaptive" || len(rest) == 2 && rest[1] != "--download" {
+			return errors.New(usage)
 		}
-		return cmdDiagnostics(ctx)
+		return cmdDiagnostics(ctx, len(rest) > 0, len(rest) == 2)
 	case "profiles":
 		return cmdProfiles()
 	case "engineering":

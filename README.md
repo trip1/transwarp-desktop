@@ -306,6 +306,55 @@ Bridge preferences under `${XDG_CONFIG_HOME:-$HOME/.config}/transwarp/`. Delete 
 RX/TX include all traffic on that tunnel device. Rates need consecutive samples on the
 same running interface within five minutes, without counter resets. `?` means unavailable.
 
+### Adaptive start (optional, Linux CLI)
+
+Use only for workloads aimed at the **common hub**. WireGuard and Nebula have
+**different peer sets**; use `sudo transwarp up NAME` for peer-specific work.
+Adaptive never changes a routing selection, takes over a running tunnel, or
+tries the other profile after refusal. It is not a daemon or failover mode.
+
+1. Pick two existing, trusted enrollments, one per protocol. Both need ordinary
+   fixed Away split with `--refresh` (less than 24 hours old). If not already
+   configured, review the Smart Routing instructions above: while manually
+   connected, preview `sudo transwarp routing NAME away --refresh`, then add
+   `--apply` only if that is your intended policy. Reconnect to use it.
+2. On the same network, manually run `sudo transwarp up NAME` for each in turn.
+   In a second terminal run `sudo transwarp diagnostics --adaptive` (append
+   `--download` on **both** for bulk; 10 MB per tunnel). Finish any transfers
+   and stop the foreground tunnel normally before starting the next one.
+3. Once fully disconnected, explicitly confirm both enrollments belong to the
+   same trusted cluster and start one tunnel, for example:
+
+   ```sh
+   sudo transwarp adaptive laptop-wg laptop-neb balanced --same-cluster
+   ```
+
+There is no common enrollment CA field. Each invocation pairs the named
+identities for this start only; the two tunnel-bound directories must also
+report the same hub name, address and WireGuard public key, matching the WG
+peer and the Nebula hub lighthouse mapping. Both need peering, matching LAN
+permissions, routes, expiry and filtered DNS, and no exit or admin grant. Special
+Shields profiles, service grants, custom certificate groups, sites, failover,
+travel, auto and trusted modes aren't candidates. The selected tunnel checks
+its live directory again during ordinary startup. The other profile's grants
+cannot be rechecked live while disconnected.
+
+Only explicit adaptive diagnostics supply evidence: at least two of five small
+HTTP requests per tunnel within 15 minutes. NetworkManager connection UUID,
+IPv4 gateway MAC, default routes and local addresses must remain identifiable
+and match at measurement and start. Changes between checks that leave no visible
+difference cannot be detected. No background tests or idle polling. Adaptive
+records in `/run/transwarp` are boot-local, mode 0600, with measurements and
+hashed identities, not raw keys, endpoints or SSIDs. Re-measure after profile,
+routing or network changes. Missing or stale probes block adaptive start.
+
+`balanced` minimizes mean RTT + 2 × jitter (ms) + 5 × HTTP failure percentage
+points; `interactive` and `gaming` use 4 × jitter. `bulk` maximizes measured hub
+download Mbps; without two downloads with ≤5% probe failures it retains the
+incumbent. The first name is the initial choice. A challenger must improve on
+the last successful choice for this pair, network and workload by **both** 20%
+and 5 ms of cost (5 Mbps for bulk). The command reports its choice and why.
+
 ### Engineering: assisted wake and Viewscreen
 
 With the tunnel up, `transwarp engineering` or `transwarp engineering refresh` fetches a

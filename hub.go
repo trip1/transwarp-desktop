@@ -109,11 +109,12 @@ func meshHTTP(freshTunnel bool) *http.Client {
 }
 
 type device struct {
-	Name   string `json:"name"`
-	MeshIP string `json:"mesh_ip"`
-	IP6    string `json:"ip6"`
-	Kind   string `json:"kind"`
-	Online bool   `json:"online"`
+	PublicKey string `json:"public_key"`
+	Name      string `json:"name"`
+	MeshIP    string `json:"mesh_ip"`
+	IP6       string `json:"ip6"`
+	Kind      string `json:"kind"`
+	Online    bool   `json:"online"`
 }
 
 type service struct {
@@ -192,26 +193,43 @@ func cmdWake(ctx context.Context, hub, name string) error {
 
 const speedBytes = 10_000_000
 
-// cmdSpeed: GET /v1/mesh/speed/down?bytes=N (time the body), then POST /v1/mesh/speed/up with N bytes. Mbit/s.
-func cmdSpeed(ctx context.Context, hub string) error {
+func hubDownload(ctx context.Context, hub string) (float64, error) {
 	base := "http://" + net.JoinHostPort(hub, fmt.Sprint(dirPort))
 	t0 := time.Now()
-	req, _ := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("%s/v1/mesh/speed/down?bytes=%d", base, speedBytes), nil)
-	resp, err := hc.Do(req)
+	req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("%s/v1/mesh/speed/down?bytes=%d", base, speedBytes), nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := meshHTTP(ctx.Value(diagnosticTunnel{}) != nil).Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return 0, fmt.Errorf("speed down: HTTP %d", resp.StatusCode)
+	}
+	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, speedBytes+1))
+	if err != nil {
+		return 0, err
+	}
+	if n != speedBytes {
+		return 0, errors.New("unexpected download size")
+	}
+	return mbps(n, time.Since(t0)), nil
+}
+
+// cmdSpeed: time a download and upload to the hub.
+func cmdSpeed(ctx context.Context, hub string) error {
+	down, err := hubDownload(ctx, hub)
 	if err != nil {
 		return err
 	}
-	n, _ := io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("speed down: HTTP %d", resp.StatusCode)
-	}
-	down := mbps(n, time.Since(t0))
-	t0 = time.Now()
-	req, _ = http.NewRequestWithContext(ctx, "POST", base+"/v1/mesh/speed/up", io.LimitReader(zeros{}, speedBytes))
+	base := "http://" + net.JoinHostPort(hub, fmt.Sprint(dirPort))
+	t0 := time.Now()
+	req, _ := http.NewRequestWithContext(ctx, "POST", base+"/v1/mesh/speed/up", io.LimitReader(zeros{}, speedBytes))
 	req.ContentLength = speedBytes
 	req.Header.Set("Content-Type", "application/octet-stream")
-	resp, err = hc.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return err
 	}

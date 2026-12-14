@@ -86,7 +86,7 @@ func summarize(times []time.Duration) sample {
 	return s
 }
 
-func cmdDiagnostics(ctx context.Context) error {
+func cmdDiagnostics(ctx context.Context, adaptive, download bool) error {
 	r, err := readState()
 	if err != nil || !alive(r.PID) {
 		return errors.New("no tunnel is up (transwarp up)")
@@ -110,6 +110,33 @@ func cmdDiagnostics(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	ctx = context.WithValue(ctx, diagnosticTunnel{}, r)
+	var x selection
+	if adaptive {
+		if !validName(r.Name) || r.ProfileID == "" || r.Exit != "none" || len(r.Sites) > 0 || r.Gateway != "" || len(r.Skipped) > 0 {
+			return errors.New("need an active refreshed fixed Away profile")
+		}
+		if err := os.Remove(observationPath(r.Name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("adaptive diagnostics need sudo: %w", err)
+		}
+		n, err := adaptiveNetwork(ctx)
+		if err != nil {
+			return err
+		}
+		var c routing
+		var a routePlan
+		x, c, a, err = candidate(r.Name, n)
+		if err != nil {
+			return err
+		}
+		if r.EnrollmentID != x.publicID || r.Kind != x.kind || r.HubID != x.authority || r.ProfileID != x.Profile || r.Routing != a.String() || r.HubIP != a.Hub.String() {
+			return errors.New("profile changed; reconnect first")
+		}
+		active := activeRouting{config: c, routePlan: a, choice: &x}
+		if err := active.confirm(ctx, &r); err != nil {
+			return err
+		}
+		x.At = time.Now().UnixMilli()
+	}
 	var reason string
 	get := func(query string, timeout time.Duration) (hubCheck, bool) {
 		var c hubCheck
@@ -162,7 +189,9 @@ func cmdDiagnostics(ctx context.Context) error {
 		return ctx.Err()
 	}
 	current, err := readState()
-	if err != nil || current.Name != r.Name || current.Kind != r.Kind || current.PID != r.PID || current.HubID != r.HubID || current.MeshIP != r.MeshIP || current.HubIP != r.HubIP || current.Iface != r.Iface || !alive(r.PID) {
+	if err != nil || current.ProfileID != r.ProfileID || current.EnrollmentID != r.EnrollmentID || current.Name != r.Name ||
+		current.Kind != r.Kind || current.PID != r.PID || current.HubID != r.HubID || current.MeshIP != r.MeshIP ||
+		current.HubIP != r.HubIP || current.Iface != r.Iface || !alive(r.PID) {
 		return errors.New("tunnel changed; rerun diagnostics")
 	}
 	if reason != "" {
@@ -220,6 +249,33 @@ func cmdDiagnostics(ctx context.Context) error {
 	path, _ := pathName(s.Path)
 	fmt.Printf("%s · hub path %s · HTTP probe loss %s · RTT %s · jitter %s\n", transport, path, loss, ms(s.Mean), ms(s.Jitter))
 	fmt.Printf("HTTP quality %s (request failures, mean RTT and jitter) · ICMP packet loss N/A\n", quality)
+	if adaptive {
+		if reason != "" || !checked || check.LAN == nil || *check.LAN != x.lan || check.Exit == nil || *check.Exit || s.Replies < 2 {
+			return errors.New("adaptive requires confirmed hub checks and two successful timings")
+		}
+		x.Mean, x.Jitter, x.Replies, x.Loss = s.Mean, s.Jitter, s.Replies, float64(5-s.Replies)*20
+		if download {
+			x.Download, err = hubDownload(ctx, r.HubIP)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("Adaptive download %.1f Mbps\n", x.Download)
+		}
+		n, e := adaptiveNetwork(ctx)
+		end, err := readState()
+		if e != nil || networkID(n) != x.Network || err != nil || end.PID != r.PID || !alive(r.PID) ||
+			end.ProfileID != r.ProfileID || end.EnrollmentID != r.EnrollmentID || ctx.Err() != nil {
+			return errors.New("network or tunnel changed; rerun diagnostics")
+		}
+		b, err := json.Marshal(x.observation)
+		if err != nil {
+			return err
+		}
+		if err := writeSecret(observationPath(r.Name), b); err != nil {
+			return err
+		}
+		fmt.Println("Adaptive observation ready for 15 minutes on this network")
+	}
 	return diagnosticHistory(r, s)
 }
 

@@ -105,6 +105,22 @@ func covers(routes []netip.Prefix, p netip.Prefix) bool {
 	return slices.ContainsFunc(routes, func(r netip.Prefix) bool { return r.Bits() <= p.Bits() && r.Contains(p.Addr()) })
 }
 
+// Nebula enrollment returns the control mesh address; the certificate and
+// directory use its overlay counterpart. Preserve the saved enrollment ID.
+func (s saved) matchesIP(ip, hub string) bool {
+	if s.MeshIP == ip {
+		return true
+	}
+	addr, _ := netip.ParseAddr(s.MeshIP)
+	h, _ := netip.ParseAddr(hub)
+	if s.Kind != "nebula" || !addr.Is4() || !h.Is4() || !netip.PrefixFrom(h, 16).Contains(addr) {
+		return false
+	}
+	b := addr.As4()
+	b[1]++
+	return netip.AddrFrom4(b).String() == ip
+}
+
 func planRoutes(s saved, c routing, n network) (a routePlan, err error) {
 	bad := errors.New("invalid enrollment routes or hub; renew and re-enroll")
 	if s.ExpiresAt != nil {
@@ -314,7 +330,7 @@ func planRoutes(s saved, c routing, n network) (a routePlan, err error) {
 	default:
 		return a, bad
 	}
-	if !self.Is4() || !self.IsPrivate() || !a.Hub.Is4() || !a.Hub.IsPrivate() || a.Hub == self || s.MeshIP != "" && s.MeshIP != self.String() {
+	if !self.Is4() || !self.IsPrivate() || !a.Hub.Is4() || !a.Hub.IsPrivate() || a.Hub == self || s.MeshIP != "" && !s.matchesIP(self.String(), a.Hub.String()) {
 		return a, bad
 	}
 	if g != nil && a.Exit != "" && (g.Exit == nil || !*g.Exit) {
@@ -459,7 +475,7 @@ func readRouting(s saved, key []byte, exit string) (routing, error) {
 func refreshRouting(ctx context.Context, s saved) (*routingGrants, error) {
 	r, err := readState()
 	bad := errors.New("refresh requires this enrollment's active tunnel; connect first")
-	if err != nil || !alive(r.PID) || r.Name != s.Name || r.Kind != s.Kind || r.MeshIP != s.MeshIP {
+	if err != nil || !alive(r.PID) || r.Name != s.Name || r.Kind != s.Kind || !s.matchesIP(r.MeshIP, r.HubIP) {
 		return nil, bad
 	}
 	if s.Kind == "wireguard" {
@@ -473,7 +489,7 @@ func refreshRouting(ctx context.Context, s saved) (*routingGrants, error) {
 			return nil, bad
 		}
 	}
-	g, err := directoryGrants(ctx, r)
+	g, err := directoryGrants(ctx, r, nil)
 	after, e := readState()
 	if e != nil || after.PID != r.PID || after.HubID != r.HubID {
 		return nil, bad
@@ -481,10 +497,14 @@ func refreshRouting(ctx context.Context, s saved) (*routingGrants, error) {
 	return g, err
 }
 
-func directoryGrants(ctx context.Context, r runState) (*routingGrants, error) {
+func directoryGrants(ctx context.Context, r runState, choice *selection) (*routingGrants, error) {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	d, err := fetchDirectory(context.WithValue(ctx, diagnosticTunnel{}, r), r.HubIP)
+	raw, err := hubCall(context.WithValue(ctx, diagnosticTunnel{}, r), r.HubIP, "GET", "/v1/mesh/directory", nil)
+	var d directory
+	if err == nil {
+		err = json.Unmarshal(raw, &d)
+	}
 	if err != nil || d.Self.Name != r.Name || d.Self.MeshIP != r.MeshIP || d.Self.Routing == nil || d.Self.ExpiresAt != nil && !time.Now().Before(*d.Self.ExpiresAt) {
 		return nil, errors.New("no matching routing directory; check connectivity and update the hub")
 	}
@@ -493,6 +513,11 @@ func directoryGrants(ctx context.Context, r runState) (*routingGrants, error) {
 			if !slices.ContainsFunc(d.Services, func(s service) bool { u, e := serviceURL(s.URL); return e == nil && u.Hostname()+"/32" == cidr }) {
 				return nil, errors.New("unverified limited service route")
 			}
+		}
+	}
+	if choice != nil {
+		if err := choice.verifyDirectory(d, raw, r); err != nil {
+			return nil, err
 		}
 	}
 	d.Self.sites = d.Sites
@@ -686,6 +711,7 @@ func strictExit(link netlink.Link, dns netip.Addr) (func(), error) {
 }
 
 type activeRouting struct {
+	choice         *selection
 	rebind         func()
 	reconnectStart time.Time
 	routePlan
@@ -696,7 +722,16 @@ type activeRouting struct {
 var errTransition = errors.New("trusted network changed")
 
 func (a activeRouting) evaluate(ctx context.Context, s saved) (routePlan, error) {
-	n, err := currentNetwork(ctx, a.config.Trust != "")
+	var n network
+	var err error
+	if a.choice != nil {
+		n, err = adaptiveNetwork(ctx)
+		if networkID(n) != a.choice.Network {
+			return routePlan{}, errors.New("adaptive network changed; retry")
+		}
+	} else {
+		n, err = currentNetwork(ctx, a.config.Trust != "")
+	}
 	if err != nil {
 		return routePlan{}, err
 	}
@@ -768,7 +803,7 @@ func (a activeRouting) installExit(link netlink.Link) (func(), error) {
 }
 func (a activeRouting) confirm(ctx context.Context, rs *runState) error {
 	if a.config.Grants != nil {
-		fresh, err := directoryGrants(ctx, *rs)
+		fresh, err := directoryGrants(ctx, *rs, a.choice)
 		if err != nil {
 			return err
 		}
